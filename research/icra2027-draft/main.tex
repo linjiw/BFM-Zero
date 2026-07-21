@@ -8,6 +8,12 @@
 \usepackage[colorlinks=true,allcolors=blue!60!black]{hyperref}
 \usepackage{cite}
 \usepackage[ruled,linesnumbered]{algorithm2e}
+\usepackage{amsthm}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{definition}{Definition}
+\newtheorem{remark}{Remark}
 
 \newcommand{\zspace}{\mathcal{Z}}
 \newcommand{\Fmap}{F}
@@ -95,6 +101,8 @@ with $u(z)$ the ensemble disagreement of the $\Fmap$ ensemble (already trained f
 is high exactly where the model \emph{confidently believes} task $z$ is achievable, \emph{fails} to achieve it, and the discriminator $d(z)$ (mean $z$-conditioned discriminator reward along the rollout) indicates the attempted behavior remains on the human manifold. High regret with high $u(z)$ flags \emph{miscalibration} rather than learnability --- those $z$ are routed to the FB losses (more relabeling weight) rather than to rollouts. This resolves, for BFMs, the classic ACL dilemma of distinguishing hard-but-learnable from unlearnable tasks~\cite{alpgmm}: the model's own value factorization tells us which is which.
 
 \emph{Interpretation.} $\mathrm{regret}(z)$ is a per-task Bellman-consistency residual of the F--B factorization along on-policy rollouts. Driving it down at the frontier is simultaneously a curriculum (practice what you fail) and a calibration objective (make $F$ honest about $\pi$'s abilities) --- we conjecture, and will test, that it tightens the gap between predicted and realized zero-shot performance, which test-time methods like OpTI-BFM~\cite{optibfm} then inherit.
+
+\emph{Pilot validation on the released checkpoint.} Both halves of the signal are measurable on the public BFM-Zero checkpoint (211M steps) without any retraining. (i) On $z$-segments extracted from the released replay buffer, promise and (bootstrapped) realization agree strongly on-distribution ($r = 0.985$; median regret $\approx 0$ with informative spread), confirming the estimator is self-consistent exactly where FB training enforces consistency. (ii) On 40 motion clips stratified by tracking difficulty, the \emph{over-promise} statistic --- promise minus the return a perfect tracker would realize for the clip's own $z$-schedule, a lower bound on $\mathrm{regret}(z)$ computable without rollouts --- correlates with the official per-clip tracking EMD at Spearman $\rho = 0.744$ ($p = 3.9\times10^{-8}$, $n=40$); its top-decile clips are precisely the dance / fightAndSports / fallAndGetUp clips the released model still fails, while mastered walking clips score lowest. The model's own value factorization already knows what it cannot do --- the premise of the fast teacher.
 
 \subsection{Fast teacher: steering the latent distribution}
 \label{sec:teacher}
@@ -189,6 +197,10 @@ SOCRATES reframes curriculum learning for the foundation-model era of robot lear
 \bibitem{optibfm} T. Rupf et al., ``Optimistic Task Inference for Behavior Foundation Models,'' ICLR, 2026. arXiv:2510.20264.
 \bibitem{bts} N. Bendib et al., ``Improving Zero-Shot Offline RL via Behavioral Task Sampling,'' ICML, 2026. arXiv:2604.25496.
 \bibitem{text2bfm} N. Shvetsov et al., ``Plan, Don't Pose: Long Composite Motion Generation with Text-Aligned BFM,'' arXiv:2605.29906, 2026.
+\bibitem{robustplr} M. Jiang et al., ``Replay-Guided Adversarial Environment Design,'' NeurIPS, 2021. arXiv:2110.02439.
+\bibitem{banerjee05} A. Banerjee, I. S. Dhillon, J. Ghosh, S. Sra, ``Clustering on the Unit Hypersphere using von Mises-Fisher Distributions,'' JMLR 6:1345--1382, 2005.
 \end{thebibliography}
+
+\input{theory}
 
 \end{document}

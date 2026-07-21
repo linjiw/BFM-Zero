@@ -37,11 +37,23 @@ Decision: (1), with (2)'s mechanism absorbed as the slow teacher's actuator.
 
 ## Key technical claims to validate early (de-risking order)
 
-1. **Regret signal sanity** (1-2 days, offline): on a trained checkpoint, compute
-   promise−realization across z types (expert-encoded, uniform, reward-prompt z's). Expect:
-   correlates with per-clip EMD where z = clip encoding; near-zero for mastered clips.
-   If this fails, the paper core fails — test first. Hooks: `F`, `B`, buffers, and eval
-   rollouts all exposed; ~200 LoC script.
+1. **Regret signal sanity — DONE, PASSED (2026-07-21).** On the official checkpoint
+   (211M steps, HF `LeCAR-Lab/BFM-Zero/new_model_for_training_code_inference`, downloaded to
+   `research/checkpoint_official/`, ~29GB incl. buffer):
+   - `validate_regret.py` (buffer z-segments, no sim): corr(promise, realized)=0.985,
+     scale ratio 1.00, median regret ≈ 0 with IQR 470 — estimator self-consistent
+     on-distribution. Bootstrap tail cuts median |gap| 911→262 (C2 pass).
+     Caveats: Σ_B is NOT ≈ I on this checkpoint (eigs 0.035–5.5) → use the UNCORRECTED
+     realization (B·z), do not invert Σ_B (correction destroys the signal, C4).
+     Disagreement gate on buffer segments was flat (C3 inconclusive there) — the F-ensemble
+     agrees on-distribution; gate value must come from off-distribution z (unresolved:
+     random-sphere z showed similar disagreement but 4.5× lower promise; investigate
+     promise-relative gating u/|P| in the pilot run).
+   - `validate_regret_clips.py` (40 clips stratified by EMD, MuJoCo backend): over-promise
+     (promise − perfect-tracker realization, a lower bound on regret computable without
+     rollouts) vs official per-clip EMD: **Spearman +0.744 (p=3.9e-8)**. Top-decile =
+     dance/fight/fallAndGetUp (the model's known failures); bottom = mastered walk clips.
+     Results CSVs beside the scripts.
 2. **vMF teacher in the loop** (1-2 weeks): replace z_buffer sampling with φ-weighted vMF
    mixture; 96M-step runs vs B1/B2 baselines on the smoke-scaled config first.
 3. **LLM actuator round-trip** (days): reward snippet → `reward_wr_inference` → z → one rollout

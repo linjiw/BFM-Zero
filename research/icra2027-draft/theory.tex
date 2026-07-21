@@ -1,0 +1,286 @@
+% Appendix: theory for SOCRATES — self-consistency regret over the FB task sphere.
+% Conventions follow Touati, Rapin & Ollivier (ICLR 2023) / FB-CPR (ICLR 2025):
+% next-state successor measure, rewards on next states, B: S -> R^d.
+% \input from main.tex (theorem environments defined in the main preamble).
+
+\appendix
+\section*{Appendix: Analysis of Self-Consistency Regret}
+\label{app:theory}
+
+\subsection{Setup and assumptions}
+
+Consider an MDP $(\mathcal{S}, \mathcal{A}, P, \gamma)$ with $\gamma \in (0,1)$, a data
+distribution $\rho$ over $\mathcal{S}$, and the next-state successor measure
+$M^{\pi}(X \mid s,a) := \sum_{t \ge 0} \gamma^{t}\Pr(s_{t+1} \in X \mid s,a,\pi)$,
+following the convention of~\cite{zeroshot_exist,fbcpr} (rewards are functions of the next
+state). An FB model provides $\Fmap : \mathcal{S}\times\mathcal{A}\times\zspace \to \mathbb{R}^d$,
+$\Bmap : \mathcal{S} \to \mathbb{R}^d$, and policies $\pi_z$ greedy w.r.t.\
+$\Fmap(s,a,z)^{\top}z$, trained so that
+$M^{\pi_z}(ds' \mid s,a) \approx \Fmap(s,a,z)^{\top}\Bmap(s')\,\rho(ds')$
+for $z \in \zspace := \{z : \|z\| = \sqrt{d}\}$. For a reward $r$ with latent embedding
+$z_r := \mathbb{E}_{\rho}[\,r(s)\Bmap(s)\,]$, exact factorization gives
+$Q_r^{\pi_z}(s,a) = \Fmap(s,a,z)^{\top}z_r$ for \emph{every} $z$~\cite{touati2021learning}.
+
+\begin{itemize}
+\item[\textbf{(A1)}] $\|\Bmap(s)\| = \sqrt{d}$ for all $s$ (enforced architecturally in
+BFM-Zero: the backward map's output layer normalizes to the sphere).
+\item[\textbf{(A2)}] $\Sigma_B := \mathbb{E}_{\rho}[\Bmap \Bmap^{\top}]$ is invertible with
+$\lambda_{\min}(\Sigma_B) \ge \lambda_0 > 0$ (driven toward $I$ by the FB orthonormality
+regularizer, coefficient $100$ in BFM-Zero; monitored during training).
+\item[\textbf{(A3)}] Rollout segments scored by the teacher are executed by $\pi_z$ itself
+(true in the BFM-Zero loop: prompts condition the current actor; exploration noise is
+$\sigma = 0.05$ and folded into $\pi_z$).
+\item[\textbf{(A4)}] The factorization error at $z$,
+$\varepsilon_z := \sup_{s,a}\, \mathbb{E}_{s' \sim \rho}\,
+\bigl|\Fmap(s,a,z)^{\top}\Bmap(s') - m^{\pi_z}(s,a,s')\bigr|$, is finite, where $m^{\pi_z}$
+is the density of $M^{\pi_z}$ w.r.t.\ $\rho$.
+\end{itemize}
+
+\begin{definition}[Implicit reward of a latent task]
+\label{def:implicit}
+For $z \in \zspace$, the \emph{implicit reward} is
+$r_z(s) := \Bmap(s)^{\top}\Sigma_B^{-1} z$; its \emph{uncorrected} form is
+$\tilde r_z(s) := \Bmap(s)^{\top} z$.
+\end{definition}
+
+\noindent\emph{Practical form.} The estimator we deploy uses $\tilde r_z$: under the
+factorization, $\mathbb{E}[\sum_t \gamma^t \Bmap(s_{t+1})^{\top}z] =
+\Fmap(s_0,a_0,z)^{\top}\Sigma_B\, z$, so the uncorrected realization matches the promise
+$\Fmap^{\top}z$ up to the same $\Sigma_B$-vs-$I$ discrepancy that the orthonormality
+regularizer controls, while avoiding inversion of an empirically ill-conditioned
+$\widehat\Sigma_B$ (on the released BFM-Zero checkpoint we measure eigenvalues of
+$\widehat\Sigma_B$ in $[0.035, 5.5]$: the trace is correct but the spectrum is spread, and
+$\widehat\Sigma_B^{-1}$ amplifies estimation noise in low-eigenvalue directions by up to
+$28\times$; empirically the uncorrected promise--realization pair is the self-consistent
+one, $r = 0.985$, cf.\ the validation study). All bounds below that reference $r_z$ hold
+for $\tilde r_z$ with $\lambda_0^{-1}$ replaced by $\lambda_{\max}(\Sigma_B)$ in the
+boundedness constants, and the $\Sigma_B$-vs-$I$ gap absorbed into $e_F(z)$.
+
+\begin{lemma}[Embedding fixed point and boundedness]
+\label{lem:fixed}
+$\mathbb{E}_{\rho}[\,r_z(s)\Bmap(s)\,] = z$, i.e.\ $z$ is exactly the FB embedding of its
+own implicit reward; under exact orthonormality ($\Sigma_B = I$), $r_z(s) = \Bmap(s)^{\top}z$.
+Moreover $\|r_z\|_{\infty} \le d/\lambda_0$ under (A1)--(A2).
+\end{lemma}
+\begin{proof}
+$\mathbb{E}_{\rho}[\Bmap(s)\Bmap(s)^{\top}]\Sigma_B^{-1}z = \Sigma_B \Sigma_B^{-1} z = z$.
+Boundedness: $|r_z(s)| \le \|\Bmap(s)\|\,\|\Sigma_B^{-1}\|\,\|z\| \le \sqrt{d}\cdot
+\lambda_0^{-1}\cdot\sqrt{d}$.
+\end{proof}
+
+\begin{definition}[Promise, realization, self-consistency regret]
+\label{def:regret}
+Let a rollout execute $\pi_z$ from $(s_0, a_0)$ for $H$ steps. With an $m$-member
+$\Fmap$-ensemble, define
+\begin{align*}
+P(z) &:= \tfrac{1}{m}\textstyle\sum_{k} \Fmap_k(s_0,a_0,z)^{\top}z
+&&\text{(promise)},\\
+\widehat{R}_H(z) &:= \textstyle\sum_{t=0}^{H-1} \gamma^{t}\, r_z(s_{t+1})
+\;+\; \gamma^{H} \tfrac{1}{m}\textstyle\sum_k \Fmap_k(s_H,a_H,z)^{\top}z
+&&\text{(realization, bootstrapped)},\\
+\mathrm{Reg}(z) &:= P(z) - \widehat{R}_H(z)
+&&\text{(self-consistency regret)},
+\end{align*}
+and the ensemble disagreement
+$u(z) := \binom{m}{2}^{-1}\sum_{k<l} \bigl|(\Fmap_k - \Fmap_l)(s_0,a_0,z)^{\top}z\bigr|$.
+\end{definition}
+
+All quantities are computable from tensors the FB training loop already produces; the
+marginal cost is one inner product per step and one forward-map call per segment endpoint.
+
+\subsection{What the realization estimates}
+
+\begin{proposition}[Estimator properties]
+\label{prop:estimator}
+Under (A1)--(A3), conditioned on $(s_0,a_0)$:
+\begin{enumerate}
+\item[(i)] \emph{(mean)} $\;\mathbb{E}\bigl[\widehat{R}_H(z)\bigr]
+= Q^{\pi_z}_{r_z}(s_0,a_0) + \gamma^{H}\,
+\mathbb{E}\bigl[\bar{\Fmap}(s_H,a_H,z)^{\top}z - Q^{\pi_z}_{r_z}(s_H,a_H)\bigr]$,
+so the truncation bias is at most
+$\gamma^{H} \sup_{s,a} |\bar{\Fmap}(s,a,z)^{\top}z - Q^{\pi_z}_{r_z}(s,a)|
+\le \gamma^{H} \cdot \varepsilon_z\, d /(\lambda_0(1-\gamma))$,
+where $\bar{\Fmap}$ denotes the ensemble mean.
+\item[(ii)] \emph{(concentration)} the average of $n$ independent rollout realizations
+deviates from its mean by more than $\epsilon$ with probability at most
+$2\exp\bigl(-n\epsilon^{2}(1-\gamma)^{2}\lambda_0^{2}/(2d^{2})\bigr)$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(i) Write $\widehat{R}_H = \sum_{t<H}\gamma^t r_z(s_{t+1}) + \gamma^H \bar\Fmap^{\top}z$.
+Taking expectations over the trajectory of $\pi_z$ and telescoping the definition of
+$Q^{\pi_z}_{r_z}(s_0,a_0) = \mathbb{E}[\sum_{t\ge0}\gamma^t r_z(s_{t+1})]$ gives the first
+claim. The error bound follows because
+$\bar\Fmap(s,a,z)^{\top}z - Q^{\pi_z}_{r_z}(s,a)
+= \int \bigl(\bar\Fmap(s,a,z)^{\top}\Bmap(s') - m^{\pi_z}(s,a,s')\bigr)\,
+r'_z(s')\rho(ds')$ in the $\Sigma_B$-corrected pairing, whose magnitude is at most
+$\varepsilon_z \|r_z\|_\infty/(1)$ summed over the discounted horizon, i.e.\
+$\le \varepsilon_z\, \|r_z\|_\infty/(1-\gamma)$; apply Lemma~\ref{lem:fixed}.
+(ii) Each truncated return lies in an interval of length
+$2\|r_z\|_{\infty}(1-\gamma^{H})/(1-\gamma) \le 2d/(\lambda_0(1-\gamma))$; apply
+Hoeffding's inequality.
+\end{proof}
+
+\subsection{Regret decomposition: the signal is (estimable) UED regret}
+
+\begin{proposition}[Decomposition]
+\label{prop:decomp}
+Let $Q^{*}_{r_z}$ be the optimal Q-function for $r_z$ and
+$\mathrm{TrueReg}(z) := Q^{*}_{r_z}(s_0,a_0) - Q^{\pi_z}_{r_z}(s_0,a_0) \ge 0$ the
+UED-style regret of $\pi_z$ on its own implicit task~\cite{paired}. Then
+\begin{equation*}
+\mathrm{Reg}(z) \;=\;
+\underbrace{\bigl[P(z) - Q^{*}_{r_z}(s_0,a_0)\bigr]}_{e_F(z)\ \text{(calibration)}}
+\;+\; \mathrm{TrueReg}(z)
+\;+\; \underbrace{\bigl[Q^{\pi_z}_{r_z}(s_0,a_0) - \widehat{R}_H(z)\bigr]}_{\zeta(z)\ \text{(noise + truncation)}},
+\end{equation*}
+where, by Theorem~8(28) of~\cite{touati2021learning} applied at $z$ (with dual pair
+$\|\cdot\|_\infty$ / $L^1(\rho)$) together with Lemma~\ref{lem:fixed},
+\begin{equation*}
+|e_F(z)| \;\le\; \frac{2\, d\, \varepsilon_z}{\lambda_0 (1-\gamma)},
+\qquad
+\mathbb{E}[\zeta(z)] \le \gamma^H \frac{d\,\varepsilon_z}{\lambda_0(1-\gamma)} .
+\end{equation*}
+Consequently $\mathbb{E}[\mathrm{Reg}(z)]$ estimates $\mathrm{TrueReg}(z)$ up to an error
+$e(z) := (2 + \gamma^{H})\, d\,\varepsilon_z/(\lambda_0(1-\gamma))$ that is controlled by
+the factorization quality \emph{at that} $z$.
+\end{proposition}
+\begin{proof}
+The identity is adding and subtracting $Q^{*}_{r_z}$ and $Q^{\pi_z}_{r_z}$.
+$\mathrm{TrueReg} \ge 0$ by optimality of $Q^*$. The bound on $e_F$: $\pi_z$ is greedy
+w.r.t.\ $\Fmap^{\top}z$, so $P(z)$ plays the role of the model's optimal-Q estimate at
+$z_{r_z} = z$ (Lemma~\ref{lem:fixed}); Theorem~8(28) of~\cite{touati2021learning} bounds
+$\sup_{s,a}|\Fmap(s,a,z_R)^{\top}z_R - Q^*(s,a)| \le 2\|r\|_\infty \varepsilon_{z}/(1-\gamma)$
+under exactly (A4)'s error functional; substitute $\|r_z\|_\infty \le d/\lambda_0$. The
+$\zeta$ bound is Proposition~\ref{prop:estimator}(i).
+\end{proof}
+
+\begin{remark}[Role of the disagreement gate]
+$e_F(z)$ is unobservable, but the ensemble disagreement $u(z)$ is a standard empirical
+surrogate for the model error at $z$: where $u(z)$ is large, the decomposition warns that
+$\mathrm{Reg}(z)$ may be dominated by calibration error rather than $\mathrm{TrueReg}(z)$.
+The frontier score $\phi(z) \propto \sigma(\mathrm{Reg}(z)/\tau_r)\,e^{-u(z)/\tau_u}$
+therefore concentrates teacher mass where the regret estimate is trustworthy. This gate is
+a heuristic (validated empirically); the propositions above quantify exactly what it must
+control.
+\end{remark}
+
+\subsection{Curriculum objective $\Rightarrow$ zero-shot guarantee}
+
+The next result is the payoff: driving worst-case self-consistency regret down over the
+sphere bounds worst-case \emph{zero-shot} suboptimality over every reward the BFM can be
+prompted with. To our knowledge no such statement appears in the FB literature (the
+published bounds are per-reward, not curriculum-facing).
+
+\begin{theorem}[Minimax regret over $\zspace$ controls zero-shot suboptimality]
+\label{thm:zeroshot}
+Let $r$ be any reward with $\|r\|_{L^2(\rho)} \le 1$ and let
+$r_B$ be its $L^2(\rho)$-projection onto $\mathrm{span}(\Bmap)$, with embedding
+$z_r = \mathbb{E}_\rho[r\Bmap]$ and sphere normalization
+$\tilde{z}_r = \sqrt{d}\, z_r / \|z_r\|$ (optimal policies are scale-invariant in $z$).
+Then, for every start state,
+\begin{equation*}
+V^{*}_{r} - V^{\pi_{\tilde z_r}}_{r}
+\;\le\;
+\underbrace{\frac{\lambda_{\max}(\Sigma_B)^{1/2}}{\sqrt{d}}\;
+\sup_{z \in \zspace} \mathrm{TrueReg}(z)}_{\text{curriculum term}}
+\;+\;
+\underbrace{\frac{2\,\|r - r_B\|_{\infty}}{1-\gamma}}_{\text{span error}} .
+\end{equation*}
+\end{theorem}
+\begin{proof}
+Decompose $V^{*}_{r} - V^{\pi}_{r} \le (V^{*}_{r} - V^{*}_{r_B}) + (V^{*}_{r_B} -
+V^{\pi}_{r_B}) + (V^{\pi}_{r_B} - V^{\pi}_{r})$. The first and third terms are each at most
+$\|r - r_B\|_\infty/(1-\gamma)$ since values are $1/(1-\gamma)$-Lipschitz in the reward
+(sup norm), giving the span error (cf.\ Theorem~14 of~\cite{touati2021learning}).
+For the middle term: $r_B \in \mathrm{span}(\Bmap)$ has embedding $z_r$, and by
+Lemma~\ref{lem:fixed} the implicit reward of $\tilde z_r$ satisfies
+$r_{\tilde z_r} = (\sqrt{d}/\|z_r\|)\, r_B$ up to the $\Sigma_B$ pairing. Rewards scale
+values linearly and leave optimal policies unchanged, so
+$V^{*}_{r_B} - V^{\pi_{\tilde z_r}}_{r_B}
+= (\|z_r\|/\sqrt{d}) \bigl(V^{*}_{r_{\tilde z_r}} - V^{\pi_{\tilde z_r}}_{r_{\tilde z_r}}\bigr)
+= (\|z_r\|/\sqrt{d})\,\mathrm{TrueReg}(\tilde z_r)$ evaluated at the start state.
+Finally $\|z_r\| = \|\mathbb{E}_\rho[r\Bmap]\| \le \lambda_{\max}(\Sigma_B)^{1/2}
+\|r\|_{L^2(\rho)} \le \lambda_{\max}(\Sigma_B)^{1/2}$ by Cauchy--Schwarz in $L^2(\rho)$,
+and $\mathrm{TrueReg}(\tilde z_r) \le \sup_{z}\mathrm{TrueReg}(z)$.
+\end{proof}
+
+Theorem~\ref{thm:zeroshot} says the teacher's objective --- pushing
+$\sup_z \mathrm{TrueReg}$ down --- \emph{is} the zero-shot generalization objective, up to
+the span error, which is a property of $\Bmap$'s representation quality and is attacked by
+the LLM teacher's task injections (novel rewards grow the effective span the FB losses see)
+rather than by the fast teacher.
+
+\subsection{Equilibrium of the teacher--student game}
+
+Define the \emph{latent dual curriculum game}: the student picks the conditioned policy
+family $\pi = (\pi_z)_{z}$, the teacher picks a distribution $q$ over $\zspace$, the
+teacher's payoff is $\mathbb{E}_{z \sim q}[\mathrm{TrueReg}^{\pi}(z)]$ and the student's is
+its negation --- the direct analogue over $\zspace$ of the dual curriculum games
+of~\cite{robustplr}, whose Corollary~2 gives: at a Nash equilibrium with an exact-regret
+teacher, the student follows a minimax-regret policy.
+
+\begin{proposition}[Approximate equilibrium under estimated regret]
+\label{prop:game}
+Suppose the teacher plays the game with payoff $\widehat{\mathrm{Reg}}$ satisfying
+$\sup_{z} |\widehat{\mathrm{Reg}}(z) - \mathrm{TrueReg}(z)| \le e$ (Proposition~\ref{prop:decomp}
+with per-$z$ error $e(z) \le e$, noise averaged out per Proposition~\ref{prop:estimator}(ii)).
+Then any Nash equilibrium of the estimated game is a $2e$-approximate Nash equilibrium of
+the true game; in particular the student is within $2e$ of the minimax value:
+$\sup_z \mathrm{TrueReg}^{\pi}(z) \le \min_{\pi'} \sup_z \mathrm{TrueReg}^{\pi'}(z) + 2e$.
+\end{proposition}
+\begin{proof}
+Standard payoff-perturbation argument for zero-sum games: for any strategy pair, the two
+payoff functions differ by at most $e$, so each player's best-response improvement in the
+true game is at most $e$ more than in the estimated game (where it is $0$ at its NE); the
+value shift is at most $e$ in each direction, giving $2e$.
+Combining with the minimax theorem over the compact sphere (payoffs continuous in $q$;
+mixed strategies over $\zspace$) yields the displayed inequality.
+\end{proof}
+
+Together, Proposition~\ref{prop:game} and Theorem~\ref{thm:zeroshot} give the chain:
+\emph{regret-teacher equilibrium} $\Rightarrow$ \emph{approximate minimax self-consistency
+regret} $\Rightarrow$ \emph{approximate worst-case zero-shot optimality over all
+embeddable rewards}, with total slack $2e + \text{span error}$ --- each component of which
+is separately monitored during training ($u(z)$ for $e$; effective rank of $\Sigma_B$ and
+reward-reconstruction probes for the span).
+
+\subsection{The teacher update as tilted moment projection}
+
+\begin{proposition}[vMF-EM step]
+\label{prop:vmf}
+Let $\{(z_i, \phi_i)\}_{i \le N}$ be archived prompts with frontier scores and
+$\hat{p}_{\phi} := \sum_i \phi_i \delta_{z_i} / \sum_i \phi_i$ the tilted empirical
+distribution. The teacher's refit
+$q_{t+1} = \arg\min_{q \in \mathcal{Q}_K} \mathrm{KL}(\hat{p}_{\phi} \,\|\, q)$ over the
+family $\mathcal{Q}_K$ of $K$-component von Mises--Fisher mixtures is exactly
+weighted maximum-likelihood; the EM iteration of~\cite{banerjee05} with sample weights
+$\phi_i$ monotonically decreases this KL, with M-step
+$\mu_k = r_k/\|r_k\|$, $A_d(\kappa_k) = \|r_k\| / (\textstyle\sum_i \phi_i\, p(k \mid z_i))$
+for the weighted resultants $r_k = \sum_i \phi_i\, p(k \mid z_i)\, z_i$
+(solved by the Banerjee approximation
+$\hat\kappa = \bar r (d - \bar r^{2})/(1 - \bar r^{2})$). The $\epsilon$-uniform floor
+$q' = (1-\epsilon) q_{t+1} + \epsilon\, \mathrm{Unif}(\zspace)$ keeps
+$\mathrm{supp}(q') = \zspace$, satisfying the support condition under which FB training
+retains its optimality characterization over the whole task sphere~\cite{fbcpr} and the
+coverage requirement of the game in Proposition~\ref{prop:game}.
+\end{proposition}
+\begin{proof}
+$\mathrm{KL}(\hat p_\phi \| q) = -\sum_i (\phi_i/\Phi) \log q(z_i) + \text{const}$ with
+$\Phi = \sum_i \phi_i$, whose minimization is weighted MLE; monotonicity of weighted EM is
+the standard Jensen bound applied to the weighted log-likelihood~\cite{banerjee05}.
+The support claim is immediate from $\epsilon > 0$.
+\end{proof}
+
+\subsection{Discussion: scope and honest limitations}
+
+(i) Proposition~\ref{prop:decomp} inherits the norms and constants of Theorem~8
+of~\cite{touati2021learning}; $\varepsilon_z$ is not directly observable, and $u(z)$ is a
+surrogate whose fidelity we evaluate empirically (checkpoint study, \S\ref{sec:experiments}).
+(ii) Theorem~\ref{thm:zeroshot}'s span error is invisible to the fast teacher by
+construction --- it is precisely the failure mode the LLM teacher's out-of-span reward
+injections are designed to surface. (iii) Proposition~\ref{prop:game} idealizes training as
+reaching equilibrium; in practice we inherit the same gap between UED theory and practice
+as~\cite{paired,robustplr}, and report empirical curricula. (iv) $\mathrm{TrueReg}$ is
+regret \emph{on the implicit task family} $\{r_z\}$; Theorem~\ref{thm:zeroshot} is what
+licenses transferring it to arbitrary embeddable prompts.

@@ -1,0 +1,3 @@
+# large downloaded artifacts (from HF LeCAR-Lab/BFM-Zero) — not for git
+checkpoint/model/model.safetensors
+checkpoint/buffers/
