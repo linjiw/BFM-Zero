@@ -1,0 +1,194 @@
+\documentclass[conference]{IEEEtran}
+% ICRA 2027 draft — compile with pdflatex (Overleaf: IEEEtran class)
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,allcolors=blue!60!black]{hyperref}
+\usepackage{cite}
+\usepackage[ruled,linesnumbered]{algorithm2e}
+
+\newcommand{\zspace}{\mathcal{Z}}
+\newcommand{\Fmap}{F}
+\newcommand{\Bmap}{B}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{\LARGE \bf SOCRATES: Self-Referential Curriculum with LLM Teachers\\for Humanoid Behavioral Foundation Models}
+
+\author{Anonymous ICRA 2027 submission%
+\thanks{Draft v0.1 — experiment sections contain the planned protocol; numbers are placeholders.}%
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Behavioral foundation models (BFMs) trained with unsupervised reinforcement learning promise a single promptable policy for humanoid control: BFM-Zero embeds motions, goals, and rewards into one spherical latent task space $\zspace$ and executes any $z \in \zspace$ zero-shot on a Unitree G1. Yet the \emph{training distribution over} $\zspace$ --- which ultimately determines what the model can be prompted to do --- is hand-set and static: a fixed mixture of uniform noise, expert encodings, and goal encodings, plus a coarse per-clip error re-weighting. We introduce \textbf{SOCRATES}, a two-timescale curriculum framework that treats the latent task space itself as the curriculum surface. At the fast timescale, a \emph{self-referential teacher} exploits a property unique to forward--backward (FB) models: for any latent task $z$, the model's own promise $F(s,a,z)^{\top}z$ and its realized return $\sum_t \gamma^{t} B(s_{t+1})^{\top}z$ are both measurable in a single rollout, yielding a dense, antagonist-free \emph{self-consistency regret} signal. The teacher maintains a von Mises--Fisher mixture over the task sphere and steers rollout prompts, relabeling mixtures, and reset states toward the competence frontier --- high-regret, low-uncertainty-collapse regions. At the slow timescale, an \emph{LLM teacher} reads training telemetry (per-clip tracking error, regret cluster summaries), diagnoses capability deficits in natural language, and injects semantic tasks by writing reward functions that are grounded into $\zspace$ through the model's existing reward-to-latent encoder --- requiring no reward training and no simulator stepping. On the BFM-Zero pipeline (1024-environment Isaac Sim, 29-DoF G1), we target (i) $\ge 2\times$ faster attainment of the eval-EMD $<0.75$ tracking bar, (ii) substantially improved worst-decile clip coverage, and (iii) improved zero-shot reward-task performance, with sim-to-real validation of the resulting checkpoints. SOCRATES turns a fixed unsupervised pretraining recipe into a self-diagnosing, language-steerable curriculum, and its regret signal is applicable to any FB-based BFM.
+\end{abstract}
+
+\section{Introduction}
+
+Humanoid whole-body control is converging on \emph{behavioral foundation models} (BFMs): policies pretrained without task rewards that can be \emph{prompted} at test time for tracking, goal reaching, or reward optimization. BFM-Zero~\cite{bfmzero} demonstrated this on real hardware by adapting forward--backward (FB) representations~\cite{touati2021learning} with conditional policy regularization (FB-CPR~\cite{fbcpr}) to a 29-DoF Unitree G1: a single 256-d latent vector $z$, living on a sphere, indexes every behavior the model knows, and all three prompt types reduce to arithmetic on the backward map $\Bmap$.
+
+A BFM is only as good as the distribution of tasks it practices. In BFM-Zero, that distribution is fixed by hand: rollout prompts are drawn from a static 0.2/0.6/0.2 mixture of goal-, expert-, and uniform-sampled $z$; half the environments always track expert clips; and the only adaptive component is a coarse clip re-weighting by tracking error, updated every 9.6M steps. Meanwhile, a decade of curriculum-learning research shows that \emph{what} you train on, \emph{when}, is often the difference between mastering hard skills and never learning them at all --- in maze worlds~\cite{paired,accel,plr}, on parameterized task spaces~\cite{alpgmm}, and decisively in legged locomotion~\cite{rudin,allsteps} and humanoid motion imitation~\cite{phc,gmt}. Yet every one of these curricula operates on \emph{hand-parameterized} task spaces: terrain parameters, level seeds, goal coordinates, clip lists. No prior work schedules the training distribution over a \emph{learned latent task space} --- even though for a BFM that space \emph{is} the task space, every point of it is executable, and the model itself carries rich signals about which of its own tasks it cannot yet do.
+
+We close this gap with \textbf{SOCRATES} (Self-referential Open-ended Curriculum via Regret And TElemetry Steering), organized around two observations.
+
+\textbf{(1) FB models grade their own homework.} Unsupervised environment design pays for its curriculum signal --- regret --- with a second agent~\cite{paired} or replay heuristics~\cite{plr}. An FB model gets regret for free: for any $z$, $\Fmap(s_0,a_0,z)^{\top}z$ is the model's \emph{promise} of the discounted return it will achieve on task $z$, while $\sum_{t}\gamma^{t}\Bmap(s_{t+1})^{\top}z$ is the \emph{realized} return under the implicit reward $r_z(s)=\Bmap(s)^{\top}z$, measurable from the same rollout with no extra networks. Their gap --- \emph{self-consistency regret} --- is a dense, per-rollout, antagonist-free curriculum signal that exists in every FB-family model but has never been exploited. Combined with the $\Fmap$-ensemble disagreement already computed for pessimism, it separates the \emph{frontier} (confident promise, failed execution: practice this) from the \emph{unlearnable} (uncertain promise: don't waste samples) --- precisely the distinction learning-progress methods~\cite{alpgmm} struggle to make from black-box returns.
+
+\textbf{(2) The backward map is a grounding interface for language.} LLM-as-teacher methods (Eureka~\cite{eureka}, Eurekaverse~\cite{eurekaverse}, CurricuLLM~\cite{curricullm}) must compile every proposal into reward or environment code and then \emph{train a policy from scratch} to evaluate it --- hours to days per iteration. A BFM inverts this economics: BFM-Zero's reward-to-latent encoder turns any reward function into an executable prompt $z$ by relabeling $\sim$150k stored transitions \emph{without stepping the simulator} --- seconds per proposal. An LLM teacher can therefore propose a semantic task (``practice pivoting while crouched''), ground it to a $z$, watch the policy attempt it, and reflect --- closing its loop three orders of magnitude faster than reward-code pipelines, and steering \emph{pretraining itself} rather than a downstream task.
+
+SOCRATES integrates both into the FB-CPR training loop as a two-timescale teacher (Fig.~\ref{fig:overview}): a fast self-referential teacher (every $\sim$100k steps) that re-shapes the latent task distribution with a von Mises--Fisher mixture over frontier regions, and a slow LLM teacher (every eval cycle) that reads telemetry, diagnoses deficits in language, and injects semantic tasks and reset curricula through the model's own encoders. Our contributions:
+
+\begin{figure}[t]
+\centering
+\framebox[\columnwidth]{\rule{0pt}{5.2cm}\parbox{0.9\columnwidth}{\centering \todo{Overview figure: task sphere $\zspace$ with frontier regions highlighted by $\phi(z)$; fast teacher (vMF mixture $\to$ rollout prompts / relabeling / resets) on a $\sim$100k-step loop; slow LLM teacher (telemetry $\to$ diagnosis $\to$ reward/goal proposals $\to$ $\Bmap$-grounding) on the eval-cycle loop; FB-CPR update loop unchanged in the center.}}}
+\caption{SOCRATES two-timescale curriculum over the latent task space of a humanoid BFM.}
+\label{fig:overview}
+\end{figure}
+\begin{itemize}
+\item \textbf{Self-consistency regret}, a free, dense curriculum signal unique to FB-style BFMs, with an uncertainty-gated frontier score that separates learnable-hard from unlearnable tasks (\S\ref{sec:regret}).
+\item \textbf{Latent-space curriculum}: the first automatic curriculum defined \emph{on the latent task space} of a foundation model --- unifying rollout prompts, relabeling mixtures, and reset-state selection as one distribution-steering problem, implemented as a vMF mixture policy over the task sphere (\S\ref{sec:teacher}).
+\item \textbf{LLM teacher grounded through the BFM}: the first language-model teacher whose proposals are grounded into a latent task space via the model's reward encoder --- no reward training, no environment code, simulator-free grounding (\S\ref{sec:llm}).
+\item An experimental protocol on the open BFM-Zero pipeline (Isaac Sim, G1) with clip-curriculum, static-$z$, and ablation baselines, and sim-to-real spot checks (\S\ref{sec:experiments}).
+\end{itemize}
+
+\section{Related Work}
+
+\textbf{Automatic curriculum learning.} Teacher--student curricula select tasks by learning progress~\cite{matiisen,alpgmm}, replay priority~\cite{plr}, or regret~\cite{paired,accel}; goal curricula generate goals of intermediate difficulty or maximal coverage~\cite{goalgan,skewfit,amigo}; reverse curricula schedule initial states~\cite{florensa_reverse,deepmimic}. All operate on hand-parameterized task/environment spaces. We inherit ALP-GMM's continuous-bandit view~\cite{alpgmm} and PAIRED's regret objective~\cite{paired}, but obtain regret without an antagonist and define the curriculum on a \emph{learned} task manifold.
+
+\textbf{Curricula for legged and humanoid robots.} Difficulty-driven curricula are load-bearing in this domain: terrain promotion/demotion at massive parallelism~\cite{rudin}, stepping-stone curricula that ablations show are necessary~\cite{allsteps}, hard-negative mining over motion clips (PHC~\cite{phc}), and per-clip adaptive sampling on a real G1 (GMT~\cite{gmt}). PULSE~\cite{pulse} distills a curriculum-trained tracker into a latent skill space --- curriculum \emph{upstream} of the latent space; we place the curriculum \emph{inside} it. BFM-Zero itself re-weights clips by tracking EMD; we subsume this as one actuator among several and make the latent distribution itself adaptive.
+
+\textbf{LLM/VLM teachers.} LLMs design rewards~\cite{eureka,text2reward,l2r}, domain randomization~\cite{dreureka}, environment curricula~\cite{eurekaverse}, and subtask sequences~\cite{curricullm}; foundation models score task interestingness~\cite{omni}; VLMs provide preference rewards~\cite{rlvlmf}. In all cases the grounding interface is code or environment text, and each proposal costs a policy-training run. Our LLM teacher grounds proposals through the BFM's reward-to-latent encoder in seconds and steers \emph{unsupervised pretraining}, not a downstream task.
+
+\textbf{Zero-shot RL and BFMs.} FB representations~\cite{touati2021learning,zeroshot_exist} and FB-CPR/Meta Motivo~\cite{fbcpr} define the model family; HILP/METRA~\cite{hilp,metra} explore alternative latent geometries; BFM-Zero~\cite{bfmzero} brings FB-CPR to real humanoid hardware. Closest to us: epistemically-guided FB exploration~\cite{epistemic_fb} derives \emph{exploration policies} from FB posterior variance (data collection, not task scheduling); OpTI-BFM~\cite{optibfm} applies UCB over task vectors \emph{at test time} on a frozen BFM; Behavioral Task Sampling~\cite{bts} shows non-uniform $z$ sampling matters but uses a \emph{static} dataset-derived distribution; Text2BFM~\cite{text2bfm} aligns language to a frozen BFM's latents for motion generation via a trained bottleneck. None adaptively schedules the latent task distribution during training; none uses an LLM teacher; none demonstrates curriculum for a humanoid BFM. We also inherit the finding of~\cite{zeroshot_exist} that zero-shot quality is highly sensitive to the training task distribution --- the lever our teacher controls.
+
+\section{Background: BFM-Zero}
+\label{sec:background}
+
+BFM-Zero trains, with no task reward, a policy $\pi(a \mid s, z)$ on $z \in \zspace = \{z \in \mathbb{R}^{256} : \|z\| = \sqrt{256}\}$, jointly with a forward map $\Fmap(s,a,z) \in \mathbb{R}^{256}$ and backward map $\Bmap(s') \in \zspace$ factorizing the successor measure $M^{\pi_z}(s,a \to s') \approx \Fmap(s,a,z)^{\top}\Bmap(s')$~\cite{touati2021learning}. For any reward $r$ with latent embedding $z_r = \mathbb{E}_\rho[\,r(s')\Bmap(s')\,]$, the Q-function is $Q_r(s,a) \approx \Fmap(s,a,z_r)^{\top}z_r$, so acting well for every $z$ means acting well for every embeddable reward. FB-CPR adds a $z$-conditioned discriminator regularizing rollouts toward 862 retargeted LaFAN clips, and BFM-Zero adds auxiliary hardware penalties, domain randomization, and asymmetric observations for sim-to-real.
+
+Three task-distribution knobs are hand-set and constitute our curriculum surface: (i) \emph{rollout prompts} --- each of 1024 environments refreshes its $z$ every 100 steps from a replay of training $z$'s, with 50\% of environments locked to expert-clip tracking schedules; (ii) \emph{update mixture} --- losses are evaluated on a fixed 0.2/0.6/0.2 mixture of goal-encoded, expert-encoded, and uniform $z$, with 80\% relabeling; (iii) \emph{resets and clip priorities} --- reset states are sampled from clips re-weighted $\propto 2^{\mathrm{EMD}}$ every 9.6M steps, with 30\% lie-down initializations. Telemetry already computed per cycle includes per-clip EMD/MPJPE and all loss terms.
+
+\section{SOCRATES}
+\label{sec:method}
+
+\subsection{Self-consistency regret on the task sphere}
+\label{sec:regret}
+
+For a rollout of horizon $H$ executed under prompt $z$ from state $s_0$, define the \emph{promise} and the \emph{realization}
+\begin{align}
+V^{\text{promise}}(z) &= \Fmap(s_0, a_0, z)^{\top} z,\\
+V^{\text{real}}(z) &= \textstyle\sum_{t=0}^{H-1} \gamma^{t}\, \Bmap(s_{t+1})^{\top} z ,
+\end{align}
+where $V^{\text{real}}$ is the discounted return under the task's implicit reward $r_z(s) = \Bmap(s)^{\top}z$.\footnote{Up to the covariance correction $\mathbb{E}[\Bmap\Bmap^\top]\!\approx\!I$ enforced by FB's orthonormality regularizer; we apply the empirical correction $(\hat{\mathbb{E}}[\Bmap\Bmap^{\top}])^{-1}$ when it drifts. A truncation correction bootstraps the tail with $\gamma^{H}\Fmap(s_H,a_H,z)^{\top}z$.} Both quantities are computed from tensors the training loop already produces; the signal costs one inner product per step. Define
+\begin{equation}
+\mathrm{regret}(z) = V^{\text{promise}}(z) - V^{\text{real}}(z), \qquad
+u(z) = \mathrm{disagree}_{k}\!\left[\Fmap_k(s_0,a_0,z)^{\top}z\right],
+\end{equation}
+with $u(z)$ the ensemble disagreement of the $\Fmap$ ensemble (already trained for pessimistic updates). The \emph{frontier score}
+\begin{equation}
+\phi(z) = \underbrace{\sigma\!\big(\mathrm{regret}(z)/\tau_r\big)}_{\text{promised but not delivered}} \cdot \underbrace{\exp\!\big(-u(z)/\tau_u\big)}_{\text{promise is trustworthy}} \cdot \underbrace{\sigma\!\big(d(z)/\tau_d\big)}_{\text{human-plausible}}
+\label{eq:frontier}
+\end{equation}
+is high exactly where the model \emph{confidently believes} task $z$ is achievable, \emph{fails} to achieve it, and the discriminator $d(z)$ (mean $z$-conditioned discriminator reward along the rollout) indicates the attempted behavior remains on the human manifold. High regret with high $u(z)$ flags \emph{miscalibration} rather than learnability --- those $z$ are routed to the FB losses (more relabeling weight) rather than to rollouts. This resolves, for BFMs, the classic ACL dilemma of distinguishing hard-but-learnable from unlearnable tasks~\cite{alpgmm}: the model's own value factorization tells us which is which.
+
+\emph{Interpretation.} $\mathrm{regret}(z)$ is a per-task Bellman-consistency residual of the F--B factorization along on-policy rollouts. Driving it down at the frontier is simultaneously a curriculum (practice what you fail) and a calibration objective (make $F$ honest about $\pi$'s abilities) --- we conjecture, and will test, that it tightens the gap between predicted and realized zero-shot performance, which test-time methods like OpTI-BFM~\cite{optibfm} then inherit.
+
+\subsection{Fast teacher: steering the latent distribution}
+\label{sec:teacher}
+
+The fast teacher maintains a mixture of $K$ von Mises--Fisher components on $\zspace$,
+$q(z) = \sum_k w_k \,\mathrm{vMF}(z; \mu_k, \kappa_k)$,
+refit every $T_f \approx 100$k env steps to recent rollout $z$'s weighted by frontier score $\phi$ (an ALP-GMM~\cite{alpgmm} analogue on the sphere; vMF replaces Gaussians). The teacher then actuates the three existing knobs, replacing hand-set constants with $q$-derived quantities under explicit exploration floors:
+\begin{itemize}
+\item \textbf{Rollout prompts}: environments draw $z \sim (1-\epsilon)\,q + \epsilon\,\mathrm{Unif}(\zspace)$, $\epsilon = 0.2$ floor, replacing pure replay of training $z$'s.
+\item \textbf{Expert-tracking assignment}: the fixed 50\% tracking share and clip choice become $\phi$-weighted --- clips whose encoded windows fall in frontier regions get tracked more, at the expense of mastered clips (subsuming BFM-Zero's EMD re-weighting at 100$\times$ finer granularity and cadence, and window- rather than clip-level).
+\item \textbf{Relabeling mixture}: the 0.2/0.6/0.2 mixture becomes adaptive, with high-$u$ (miscalibrated) regions upweighted in the FB-loss relabeling stream.
+\item \textbf{Resets}: reset frames are sampled from within-clip segments whose local tracking regret is highest (a reverse-curriculum~\cite{florensa_reverse} inside each clip), and the lie-down probability anneals with measured get-up competence.
+\end{itemize}
+Guardrails: per-component trust regions on $(\mu_k,\kappa_k)$ drift, a minimum mass on expert-encoded $z$ to preserve the CPR anchor, and automatic fallback to the default mixture if discriminator scores or auxiliary costs degrade beyond thresholds --- the curriculum must never trade hardware safety for coverage.
+
+\subsection{Slow teacher: LLM-guided semantic curriculum}
+\label{sec:llm}
+
+Every evaluation cycle ($\sim$9.6M steps), the LLM teacher receives a structured capability report: per-clip EMD ranked with \emph{motion names} (the clip taxonomy --- walk, dance, fight, get-up --- is language), vMF cluster summaries with nearest-clip annotations, regret/uncertainty statistics, auxiliary-cost trends, and the history of its own past proposals with measured outcomes. It acts through three grounded actuators, each a function the pipeline already exposes:
+\begin{enumerate}
+\item \textbf{Reward-prompt injection}: the LLM writes reward functions in the repo's G1 reward API (as in Eureka~\cite{eureka}, but $\sim$20-line snippets over qpos/qvel); each is embedded \emph{without simulation} by relabeling $\sim$150k buffered transitions, $z_{\text{new}} = \mathrm{proj}_{\zspace}\!\big(\sum_i \mathrm{softmax}(10\, r)_i\, r_i \Bmap(s'_i)\big)$, validated by one rollout scored with the same $r$ and by $\phi(z_{\text{new}})$, then added to the prompt pool with a decaying weight. Cost per proposal: seconds, not GPU-days --- the economic inversion that makes LLM-in-the-loop \emph{pretraining} feasible.
+\item \textbf{Goal-prompt injection}: the LLM selects or perturbs goal frames (e.g., low crouches, asymmetric stances under-represented in high-$\phi$ regions); grounding is $z = \mathrm{proj}_{\zspace}(\Bmap(s_{\text{goal}}))$.
+\item \textbf{Data re-weighting directives}: named-clip-family re-weighting and reset-distribution adjustments (e.g., ``double fall-and-get-up resets; the get-up regret cluster is growing''), executed through the existing prioritization interface.
+\end{enumerate}
+The LLM never touches gradients, losses, or simulator code; every proposal enters through the same $z$-arithmetic the model already uses for inference, and every proposal's effect is measured (did $\phi$ in the targeted region fall? did the target clips' EMD improve?) and fed back into its next context --- an evolutionary reflect loop~\cite{eureka} whose unit of proposal is a \emph{task in latent space} rather than a reward for one skill. Against OMNI~\cite{omni}, which scores a discrete task list by interestingness, our LLM \emph{creates} tasks in a continuous executable space; against CurricuLLM~\cite{curricullm} and Eurekaverse~\cite{eurekaverse}, grounding is simulator-free and per-proposal cost is negligible.
+
+\subsection{Integration}
+Algorithm~\ref{alg:socrates} summarizes: the FB-CPR update loop is unchanged; SOCRATES only replaces \emph{where $z$'s, clips, and resets come from}. The fast teacher adds $<1\%$ step-time overhead (inner products + periodic vMF fit); the slow teacher runs asynchronously on CPU/API.
+
+\begin{algorithm}[t]
+\small
+\caption{SOCRATES (changes to FB-CPR training in \textbf{bold})}
+\label{alg:socrates}
+Initialize FB-CPR agent, buffers; teacher $q \leftarrow \mathrm{Unif}(\zspace)$; prompt pool $\mathcal{P} \leftarrow \emptyset$\;
+\For{each environment step batch}{
+  \textbf{sample rollout prompts} $z \sim (1-\epsilon)q + \epsilon\,\mathrm{Unif}(\zspace)$, mixed with $\mathcal{P}$ and $\phi$-weighted expert-tracking schedules\;
+  step 1024 envs; \textbf{log per-rollout} $V^{\text{promise}}, V^{\text{real}}, u(z), d(z)$\;
+  \If{update step}{FB-CPR losses with \textbf{teacher-weighted relabeling mixture}\;}
+  \If{every $T_f$ steps}{refit vMF mixture $q$ to recent $z$'s weighted by $\phi(z)$ (Eq.~\ref{eq:frontier}); update reset-frame distribution from within-clip regret\;}
+  \If{every eval cycle}{run tracking eval; \textbf{send telemetry to LLM teacher}; ground its reward/goal proposals via $\Bmap$; validate each with one rollout; add survivors to $\mathcal{P}$; apply clip/reset directives\;}
+}
+\end{algorithm}
+
+\section{Experimental Protocol}
+\label{sec:experiments}
+
+\textbf{Setup.} BFM-Zero pipeline unmodified except the teacher: Isaac Sim, 1024 envs, G1 29-DoF, 862 LaFAN clips, 384M steps budget (and a 96M-step budget track to expose sample-efficiency differences). Sim-to-real spot checks on G1 hardware for final checkpoints (tracking, get-up, and 5 reward tasks), following BFM-Zero's deployment path (ONNX actor).
+
+\textbf{Baselines.} (B1) BFM-Zero as released (static mixture + EMD clip prioritization); (B2) no-curriculum (uniform $z$, uniform clips); (B3) GMT-style adaptive \emph{clip} sampling only~\cite{gmt} (the strongest prior curriculum, at clip granularity); (B4) static dataset-derived $z$ distribution (Behavioral Task Sampling~\cite{bts} adapted online); (B5) ALP-GMM on raw return instead of regret (tests the value of the FB-specific signal); (B6) SOCRATES-fast only; (B7) SOCRATES-full (fast + LLM). LLM ablations: teacher model class, frozen-proposal replay (are the proposals or the adaptivity doing the work?), random-reward-injection control.
+
+\textbf{Metrics.} (i) \emph{Sample efficiency}: env steps to eval-EMD $<0.75$ (BFM-Zero's published bar); (ii) \emph{coverage/tail}: worst-decile per-clip EMD, fraction of clips $<$ threshold; (iii) \emph{zero-shot generality}: the 20+ reward-task suite (move-ego, raise-arms, crouch, sit, spin) via reward-prompting, plus goal-reaching success and get-up rate from lie-down; (iv) \emph{calibration}: promise--realization gap distribution over held-out $z$ (new; ties to \S\ref{sec:regret}); (v) \emph{safety}: auxiliary-cost trajectories, no degradation vs.\ B1; (vi) \emph{hardware}: qualitative + task-success spot checks. Three seeds minimum per arm; we report step-matched and wall-clock-matched comparisons (teacher overhead included).
+
+\textbf{Hypotheses.} H1: frontier-driven $z$ steering dominates clip-level curricula (B7/B6 $>$ B3 $>$ B1 $>$ B2 on (i)--(iii)). H2: regret outperforms raw-return learning progress as the teacher signal (B6 $>$ B5). H3: LLM injection specifically improves \emph{semantic} coverage --- reward-task families never encoded by the fast teacher's clip-derived clusters (B7 $>$ B6 on (iii), matched on (i)). H4: regret-trained models are better calibrated (iv), improving few-shot task inference downstream.
+
+\section{Limitations and Risks}
+Self-consistency regret conflates policy suboptimality with representation error where $\mathbb{E}[\Bmap\Bmap^{\top}]$ drifts from identity (we monitor and correct, but the correction is itself estimated). The LLM teacher's reward proposals are constrained to the embeddable-reward span of $\Bmap$; tasks outside it ground poorly, and we rely on the validation rollout to reject them. Curriculum-induced distribution shift interacts with the CPR discriminator (guardrails in \S\ref{sec:teacher} address this, but adversarial dynamics under a moving task distribution are not fully understood). Hardware validation is spot-check, not exhaustive.
+
+\section{Conclusion}
+SOCRATES reframes curriculum learning for the foundation-model era of robot learning: when the task space is a learned latent manifold and the model factorizes its own values, the curriculum signal is free, dense, and self-referential --- and language can steer pretraining through the model's own grounding interface at negligible cost. We expect the self-consistency-regret principle to transfer to any FB-family BFM, and the LLM-through-the-encoder pattern to any promptable robot policy with a reward-to-prompt pathway.
+
+\begin{thebibliography}{99}\small
+\bibitem{bfmzero} Y. Li et al., ``BFM-Zero: A Promptable Behavioral Foundation Model for Humanoid Control Using Unsupervised RL,'' arXiv:2511.04131, 2025.
+\bibitem{touati2021learning} A. Touati and Y. Ollivier, ``Learning One Representation to Optimize All Rewards,'' NeurIPS, 2021. arXiv:2103.07945.
+\bibitem{fbcpr} A. Tirinzoni, A. Touati, et al., ``Zero-Shot Whole-Body Humanoid Control via Behavioral Foundation Models,'' ICLR, 2025. arXiv:2504.11054.
+\bibitem{zeroshot_exist} A. Touati, J. Rapin, Y. Ollivier, ``Does Zero-Shot Reinforcement Learning Exist?'' ICLR, 2023. arXiv:2209.14935.
+\bibitem{alpgmm} R. Portelas et al., ``Teacher Algorithms for Curriculum Learning of Deep RL in Continuously Parameterized Environments,'' CoRL, 2019. arXiv:1910.07224.
+\bibitem{matiisen} T. Matiisen et al., ``Teacher-Student Curriculum Learning,'' IEEE TNNLS, 2019. arXiv:1707.00183.
+\bibitem{paired} M. Dennis et al., ``Emergent Complexity and Zero-Shot Transfer via Unsupervised Environment Design,'' NeurIPS, 2020. arXiv:2012.02096.
+\bibitem{plr} M. Jiang, E. Grefenstette, T. Rockt\"aschel, ``Prioritized Level Replay,'' ICML, 2021. arXiv:2010.03934.
+\bibitem{accel} J. Parker-Holder et al., ``Evolving Curricula with Regret-Based Environment Design,'' ICML, 2022. arXiv:2203.01302.
+\bibitem{goalgan} C. Florensa et al., ``Automatic Goal Generation for RL Agents,'' ICML, 2018. arXiv:1705.06366.
+\bibitem{skewfit} V. Pong et al., ``Skew-Fit: State-Covering Self-Supervised RL,'' ICML, 2020. arXiv:1903.03698.
+\bibitem{amigo} A. Campero et al., ``Learning with AMIGo: Adversarially Motivated Intrinsic Goals,'' ICLR, 2021. arXiv:2006.12122.
+\bibitem{florensa_reverse} C. Florensa et al., ``Reverse Curriculum Generation for RL,'' CoRL, 2017. arXiv:1707.05300.
+\bibitem{deepmimic} X. B. Peng et al., ``DeepMimic,'' SIGGRAPH, 2018. arXiv:1804.02717.
+\bibitem{rudin} N. Rudin et al., ``Learning to Walk in Minutes Using Massively Parallel Deep RL,'' CoRL, 2021. arXiv:2109.11978.
+\bibitem{allsteps} Z. Xie et al., ``ALLSTEPS: Curriculum-Driven Learning of Stepping Stone Skills,'' SCA, 2020. arXiv:2005.04323.
+\bibitem{phc} Z. Luo et al., ``Perpetual Humanoid Control for Real-time Simulated Avatars,'' ICCV, 2023. arXiv:2305.06456.
+\bibitem{pulse} Z. Luo et al., ``Universal Humanoid Motion Representations for Physics-Based Control,'' ICLR, 2024. arXiv:2310.04582.
+\bibitem{gmt} Z. Chen et al., ``GMT: General Motion Tracking for Humanoid Whole-Body Control,'' arXiv:2506.14770, 2025.
+\bibitem{eureka} Y. J. Ma et al., ``Eureka: Human-Level Reward Design via Coding LLMs,'' ICLR, 2024. arXiv:2310.12931.
+\bibitem{dreureka} Y. J. Ma et al., ``DrEureka: Language Model Guided Sim-to-Real Transfer,'' RSS, 2024. arXiv:2406.01967.
+\bibitem{eurekaverse} W. Liang et al., ``Eurekaverse: Environment Curriculum Generation via LLMs,'' CoRL, 2024. arXiv:2411.01775.
+\bibitem{curricullm} K. Ryu et al., ``CurricuLLM: Automatic Task Curricula Design for Learning Complex Robot Skills using LLMs,'' ICRA, 2025. arXiv:2409.18382.
+\bibitem{text2reward} T. Xie et al., ``Text2Reward,'' ICLR, 2024. arXiv:2309.11489.
+\bibitem{l2r} W. Yu et al., ``Language to Rewards for Robotic Skill Synthesis,'' CoRL, 2023. arXiv:2306.08647.
+\bibitem{omni} J. Zhang et al., ``OMNI: Open-endedness via Models of Human Notions of Interestingness,'' ICLR, 2024. arXiv:2306.01711.
+\bibitem{rlvlmf} Y. Wang et al., ``RL-VLM-F: RL from Vision Language Foundation Model Feedback,'' ICML, 2024. arXiv:2402.03681.
+\bibitem{hilp} S. Park, T. Kreiman, S. Levine, ``Foundation Policies with Hilbert Representations,'' ICML, 2024. arXiv:2402.15567.
+\bibitem{metra} S. Park et al., ``METRA,'' ICLR, 2024. arXiv:2310.08887.
+\bibitem{epistemic_fb} N. Armengol Urp\'i et al., ``Epistemically-Guided Forward-Backward Exploration,'' RLJ, 2025. arXiv:2507.05477.
+\bibitem{optibfm} T. Rupf et al., ``Optimistic Task Inference for Behavior Foundation Models,'' ICLR, 2026. arXiv:2510.20264.
+\bibitem{bts} N. Bendib et al., ``Improving Zero-Shot Offline RL via Behavioral Task Sampling,'' ICML, 2026. arXiv:2604.25496.
+\bibitem{text2bfm} N. Shvetsov et al., ``Plan, Don't Pose: Long Composite Motion Generation with Text-Aligned BFM,'' arXiv:2605.29906, 2026.
+\end{thebibliography}
+
+\end{document}
