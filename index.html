@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BFM-Zero Explained — How a Promptable Behavioral Foundation Model Works</title>
+<meta name="description" content="A code-level explainer of BFM-Zero: forward-backward representations, FB-CPR training, Isaac Sim infrastructure, and zero-shot prompting for humanoid control.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<nav class="topnav">
+  <div class="topnav-inner">
+    <a class="brand" href="index.html"><img src="assets/logo.png" alt=""> BFM-Zero Explained</a>
+    <a class="navlink" href="#overview">Overview</a>
+    <a class="navlink" href="#fb">FB Theory</a>
+    <a class="navlink" href="#model">Model</a>
+    <a class="navlink" href="#training">Training</a>
+    <a class="navlink" href="#infra">Infrastructure</a>
+    <a class="navlink" href="#inference">Inference</a>
+    <a class="navlink" href="setup.html">Setup Guide</a>
+  </div>
+</nav>
+
+<div class="hero">
+  <h1>BFM-Zero, Explained</h1>
+  <p class="sub">A code-level walkthrough of a <strong>promptable behavioral foundation model</strong> for humanoid control —
+  what the networks are, what the losses do, how the Isaac Sim training factory is wired,
+  and how one policy does tracking, goal-reaching, and reward tasks <em>zero-shot</em>.</p>
+  <div class="links">
+    <a href="https://arxiv.org/abs/2511.04131">Paper (arXiv:2511.04131)</a>
+    <a href="https://github.com/LeCAR-Lab/BFM-Zero">Code (LeCAR-Lab/BFM-Zero)</a>
+    <a href="https://lecar-lab.github.io/BFM-Zero/">Official project page</a>
+    <a href="setup.html">Practical setup guide →</a>
+  </div>
+</div>
+
+<div class="toc-grid">
+  <a href="#overview"><span class="t">1 · The Big Picture</span><span class="d">One policy, prompted by a latent z, no task rewards</span></a>
+  <a href="#fb"><span class="t">2 · Forward-Backward Theory</span><span class="d">The successor-measure factorization that makes prompting possible</span></a>
+  <a href="#model"><span class="t">3 · The Model</span><span class="d">Six networks and who sees what</span></a>
+  <a href="#training"><span class="t">4 · Training (FB-CPR)</span><span class="d">Five losses, z relabeling, expert imitation</span></a>
+  <a href="#infra"><span class="t">5 · Infrastructure</span><span class="d">Isaac Sim, buffers, motion library, the training loop</span></a>
+  <a href="#inference"><span class="t">6 · Prompting / Inference</span><span class="d">Tracking, goals, rewards — all as z arithmetic</span></a>
+</div>
+
+<main>
+
+<!-- ================================================================ -->
+<section id="overview">
+  <h2><span class="secno">1</span>The Big Picture</h2>
+
+  <p><strong>BFM-Zero</strong> (LeCAR Lab, CMU + Meta) trains a single whole-body controller for the
+  Unitree G1 humanoid that is <em>promptable</em>: after one unsupervised training run, the same frozen policy can
+  track motion-capture clips, reach goal poses, and optimize hand-written rewards — without any fine-tuning.
+  The trick is that the policy <code>π(a | s, z)</code> is conditioned on a 256-dimensional latent vector
+  <strong>z</strong>, and every kind of task can be <em>translated into a z</em>.</p>
+
+  <div class="diagram">
+    <svg viewBox="0 0 860 300" font-family="sans-serif" font-size="14">
+      <!-- prompt boxes -->
+      <rect x="20" y="20" width="200" height="62" rx="8" fill="#1a212c" stroke="#58a6ff"/>
+      <text x="120" y="45" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Motion clip</text>
+      <text x="120" y="66" text-anchor="middle" fill="#9fb0c3" font-size="12">"do this dance"</text>
+      <rect x="20" y="118" width="200" height="62" rx="8" fill="#1a212c" stroke="#7ee787"/>
+      <text x="120" y="143" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Goal pose</text>
+      <text x="120" y="164" text-anchor="middle" fill="#9fb0c3" font-size="12">"end up standing like this"</text>
+      <rect x="20" y="216" width="200" height="62" rx="8" fill="#1a212c" stroke="#ffa657"/>
+      <text x="120" y="241" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Reward function</text>
+      <text x="120" y="262" text-anchor="middle" fill="#9fb0c3" font-size="12">"walk forward at 0.7 m/s"</text>
+      <!-- arrows to encoder -->
+      <path d="M220 51 C 280 51, 280 120, 330 138" stroke="#58a6ff" fill="none" stroke-width="2"/>
+      <path d="M220 149 L 330 149" stroke="#7ee787" fill="none" stroke-width="2"/>
+      <path d="M220 247 C 280 247, 280 178, 330 160" stroke="#ffa657" fill="none" stroke-width="2"/>
+      <!-- encoder -->
+      <rect x="332" y="118" width="180" height="62" rx="8" fill="#202a38" stroke="#d2a8ff" stroke-width="2"/>
+      <text x="422" y="143" text-anchor="middle" fill="#dfe7f1" font-weight="bold">z encoding</text>
+      <text x="422" y="164" text-anchor="middle" fill="#9fb0c3" font-size="12">B(s), Σ w·r·B(s'), …</text>
+      <!-- z arrow -->
+      <path d="M512 149 L 580 149" stroke="#d2a8ff" fill="none" stroke-width="2.5" marker-end="url(#arr)"/>
+      <text x="546" y="140" text-anchor="middle" fill="#d2a8ff" font-family="monospace" font-size="15">z ∈ R²⁵⁶</text>
+      <!-- policy -->
+      <rect x="584" y="106" width="250" height="86" rx="8" fill="#202a38" stroke="#ff7b72" stroke-width="2"/>
+      <text x="709" y="138" text-anchor="middle" fill="#dfe7f1" font-weight="bold">One frozen policy</text>
+      <text x="709" y="160" text-anchor="middle" fill="#dfe7f1" font-family="monospace">π(a | s, z)</text>
+      <text x="709" y="180" text-anchor="middle" fill="#9fb0c3" font-size="12">29-DoF Unitree G1, 50 Hz</text>
+      <defs>
+        <marker id="arr" markerWidth="10" markerHeight="8" refX="8" refY="4" orient="auto">
+          <path d="M0,0 L9,4 L0,8 z" fill="#d2a8ff"/>
+        </marker>
+      </defs>
+    </svg>
+    <div class="caption">Every prompt type — a motion, a goal, a reward — is encoded into the same latent space, then fed to the same policy.</div>
+  </div>
+
+  <p>Three design choices define the system:</p>
+  <ul>
+    <li><strong>Unsupervised RL with Forward-Backward (FB) representations</strong> — instead of learning one task, the agent learns a
+    <em>family</em> of policies indexed by z, tied together by a factorization of long-run state-visitation dynamics (§2).</li>
+    <li><strong>FB-CPR: regularization toward human data</strong> — a z-conditioned discriminator keeps the unsupervised policies inside the
+    manifold of human-like behavior defined by 862 retargeted LaFAN motion clips (§4).</li>
+    <li><strong>Sim-to-real machinery baked in</strong> — asymmetric actor/critic observations, aggressive domain randomization,
+    action-history conditioning, and auxiliary smoothness penalties make the result deployable on a real G1 (§3, §5).</li>
+  </ul>
+
+  <div class="callout purple">
+    <span class="label">Lineage</span>
+    BFM-Zero builds on <strong>FB representations</strong> (Touati &amp; Ollivier, 2021) and <strong>FB-CPR</strong>
+    (Meta's "Motivo" line of work — the repo's package is literally named <code>motivo-isaac</code>), transplanted from a
+    MuJoCo character to a real humanoid via the HumanoidVerse/Isaac Sim stack. The agent class used in training is
+    <code>FBcprAuxAgent</code>: FB&nbsp;+&nbsp;CPR&nbsp;+&nbsp;auxiliary sim-to-real rewards.
+  </div>
+</section>
+
+<!-- ================================================================ -->
+<section id="fb">
+  <h2><span class="secno">2</span>Forward-Backward Theory — why prompting works</h2>
+
+  <p>The heart of the method is the <strong>successor measure</strong>: for a policy π, <code>M<sup>π</sup>(s, a, X)</code> is the
+  discounted amount of time the agent spends in a set of states X after starting at (s, a). All value functions can be expressed with it:
+  a reward r just weights that occupancy. FB methods approximate it with two networks in factored form:</p>
+
+  <div class="eq">
+    M<sup>π<sub>z</sub></sup>(s, a → s′) &nbsp;≈&nbsp; F(s, a, z) · B(s′)
+    <span class="note">F ("forward") predicts where the z-policy will go; B ("backward") embeds where a state can be reached from. Both output vectors in R²⁵⁶.</span>
+  </div>
+
+  <p>The magic consequence: if a reward function r can be embedded as
+  <code>z<sub>r</sub> = E<sub>ρ</sub>[ r(s′) · B(s′) ]</code>, then</p>
+
+  <div class="eq">
+    Q<sup>π<sub>z</sub></sup><sub>r</sub>(s, a) &nbsp;≈&nbsp; F(s, a, z<sub>r</sub>) · z<sub>r</sub>
+    <span class="note">The Q-function for ANY reward is a dot product — no retraining, no new critic. Acting greedily w.r.t. it is exactly what the z-conditioned actor was trained to do.</span>
+  </div>
+
+  <p>So at test time, "solving a new task" reduces to <strong>computing one 256-d vector</strong>:</p>
+  <ul>
+    <li><strong>Reward task</strong> → z = reward-weighted average of B over states you've seen (§6.3).</li>
+    <li><strong>Goal pose</strong> → z = B(goal state): "maximize occupancy of that state" (§6.2).</li>
+    <li><strong>Motion tracking</strong> → a <em>sequence</em> z<sub>t</sub> = smoothed B over the clip's frames: chase each next frame (§6.1).</li>
+  </ul>
+
+  <h3>The geometry of z</h3>
+  <p>Everything z-related lives on a sphere. <code>sample_z</code> draws Gaussian noise and <code>project_z</code> normalizes it to
+  radius √256 = 16 <span class="filetag">agents/fb/model.py:119-126</span>. The backward map's final layer applies the same normalization
+  <span class="filetag">agents/nn_models.py:686-691</span>. Sampled z's, encoded goals, encoded experts, and reward embeddings are therefore
+  directly comparable — one smooth latent space where nearby z's mean similar behaviors. That is what the paper means by an
+  "explainable, smooth latent representation."</p>
+
+  <div class="callout">
+    <span class="label">Intuition</span>
+    Think of B as a learned "behavioral GPS coordinate" for states, and F as a predictor of which coordinates the policy π<sub>z</sub> will visit.
+    Training forces the pair to be consistent for every z on the sphere simultaneously — so the actor effectively learns
+    <em>all tasks expressible in the span of B</em> at once.
+  </div>
+</section>
+
+<!-- ================================================================ -->
+<section id="model">
+  <h2><span class="secno">3</span>The Model — six networks, and who sees what</h2>
+
+  <p>The trained object, <code>FBcprAuxModel</code> <span class="filetag">agents/fb_cpr_aux/model.py</span>, bundles six networks.
+  A key sim-to-real design is <strong>asymmetry</strong>: only the actor must run on the real robot, so only the actor is restricted to
+  onboard-observable inputs.</p>
+
+  <h3>Observations (G1, 29 DoF)</h3>
+  <table>
+    <tr><th>Key</th><th>Dim</th><th>Contents</th><th>Noise</th><th>Who consumes it</th></tr>
+    <tr><td><code>state</code></td><td>64</td><td>joint pos (29) + joint vel (29) + projected gravity (3) + base angular velocity (3)</td><td>yes (per-key scales)</td><td>everyone</td></tr>
+    <tr><td><code>last_action</code></td><td>29</td><td>previous policy action</td><td>—</td><td>actor, F, critics</td></tr>
+    <tr><td><code>history_actor</code></td><td>372</td><td>4 past steps × (actions + base ang vel + joint pos + joint vel + gravity)</td><td>inherits</td><td>actor, F, critics</td></tr>
+    <tr><td><code>privileged_state</code></td><td>463</td><td>root height + heading-local positions, rotations, velocities of all 31 bodies (max-coords)</td><td><strong>none</strong></td><td>F, B, critics, discriminator — <strong>never the actor</strong></td></tr>
+  </table>
+
+  <div class="diagram">
+    <svg viewBox="0 0 880 430" font-family="sans-serif" font-size="13">
+      <!-- input column -->
+      <rect x="15" y="30" width="150" height="46" rx="7" fill="#1a212c" stroke="#58a6ff"/>
+      <text x="90" y="49" text-anchor="middle" fill="#dfe7f1" font-weight="bold">state (64)</text>
+      <text x="90" y="66" text-anchor="middle" fill="#9fb0c3" font-size="11">proprioception</text>
+      <rect x="15" y="90" width="150" height="46" rx="7" fill="#1a212c" stroke="#58a6ff"/>
+      <text x="90" y="109" text-anchor="middle" fill="#dfe7f1" font-weight="bold">last_action (29)</text>
+      <text x="90" y="126" text-anchor="middle" fill="#9fb0c3" font-size="11">+ history_actor (372)</text>
+      <rect x="15" y="150" width="150" height="46" rx="7" fill="#1a212c" stroke="#ffa657" stroke-dasharray="5,3"/>
+      <text x="90" y="169" text-anchor="middle" fill="#ffa657" font-weight="bold">privileged_state (463)</text>
+      <text x="90" y="186" text-anchor="middle" fill="#9fb0c3" font-size="11">sim-only, noiseless</text>
+      <rect x="15" y="230" width="150" height="46" rx="7" fill="#1a212c" stroke="#d2a8ff"/>
+      <text x="90" y="249" text-anchor="middle" fill="#d2a8ff" font-weight="bold">z (256)</text>
+      <text x="90" y="266" text-anchor="middle" fill="#9fb0c3" font-size="11">the prompt</text>
+      <rect x="15" y="290" width="150" height="46" rx="7" fill="#1a212c" stroke="#7ee787"/>
+      <text x="90" y="309" text-anchor="middle" fill="#7ee787" font-weight="bold">action (29)</text>
+      <text x="90" y="326" text-anchor="middle" fill="#9fb0c3" font-size="11">for F / critics</text>
+
+      <!-- networks -->
+      <g>
+        <rect x="330" y="15" width="230" height="58" rx="8" fill="#202a38" stroke="#ff7b72" stroke-width="2"/>
+        <text x="445" y="38" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Actor π(a|s,z)</text>
+        <text x="445" y="56" text-anchor="middle" fill="#9fb0c3" font-size="11">residual MLP 2048×6 → tanh, TruncNormal σ=0.05</text>
+
+        <rect x="330" y="85" width="230" height="58" rx="8" fill="#202a38" stroke="#58a6ff" stroke-width="2"/>
+        <text x="445" y="108" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Forward map F(s,a,z) ×2 ensemble</text>
+        <text x="445" y="126" text-anchor="middle" fill="#9fb0c3" font-size="11">residual MLP 2048×6, two-tower embed → R²⁵⁶</text>
+
+        <rect x="330" y="155" width="230" height="58" rx="8" fill="#202a38" stroke="#7ee787" stroke-width="2"/>
+        <text x="445" y="178" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Backward map B(s′)</text>
+        <text x="445" y="196" text-anchor="middle" fill="#9fb0c3" font-size="11">small MLP 256×1 → normalized to ‖B‖=16</text>
+
+        <rect x="330" y="225" width="230" height="58" rx="8" fill="#202a38" stroke="#ffa657" stroke-width="2"/>
+        <text x="445" y="248" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Critic + Aux critic (each ×2)</text>
+        <text x="445" y="266" text-anchor="middle" fill="#9fb0c3" font-size="11">residual MLP 2048×6 → scalar Q</text>
+
+        <rect x="330" y="295" width="230" height="58" rx="8" fill="#202a38" stroke="#d2a8ff" stroke-width="2"/>
+        <text x="445" y="318" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Discriminator D(s, z)</text>
+        <text x="445" y="336" text-anchor="middle" fill="#9fb0c3" font-size="11">MLP 1024×3 → logit "is this expert-like?"</text>
+      </g>
+
+      <!-- edges -->
+      <g stroke-width="1.6" fill="none">
+        <path d="M165 53 L 330 40" stroke="#58a6ff"/>
+        <path d="M165 113 L 330 48" stroke="#58a6ff"/>
+        <path d="M165 253 L 330 56" stroke="#d2a8ff"/>
+        <path d="M165 53 C 250 53, 250 105, 330 105" stroke="#58a6ff"/>
+        <path d="M165 113 L 330 113" stroke="#58a6ff"/>
+        <path d="M165 173 L 330 121" stroke="#ffa657" stroke-dasharray="5,3"/>
+        <path d="M165 253 C 250 253, 250 129, 330 129" stroke="#d2a8ff"/>
+        <path d="M165 313 C 250 313, 250 137, 330 137" stroke="#7ee787"/>
+        <path d="M165 53 C 240 53, 240 175, 330 175" stroke="#58a6ff"/>
+        <path d="M165 173 L 330 191" stroke="#ffa657" stroke-dasharray="5,3"/>
+        <path d="M165 53 C 240 53, 240 240, 330 240" stroke="#58a6ff"/>
+        <path d="M165 113 C 240 113, 240 248, 330 248" stroke="#58a6ff"/>
+        <path d="M165 173 C 240 173, 240 256, 330 256" stroke="#ffa657" stroke-dasharray="5,3"/>
+        <path d="M165 253 C 240 253, 240 264, 330 264" stroke="#d2a8ff"/>
+        <path d="M165 313 C 240 313, 240 272, 330 272" stroke="#7ee787"/>
+        <path d="M165 53 C 235 53, 235 310, 330 310" stroke="#58a6ff"/>
+        <path d="M165 173 C 235 173, 235 322, 330 322" stroke="#ffa657" stroke-dasharray="5,3"/>
+        <path d="M165 253 C 235 253, 235 334, 330 334" stroke="#d2a8ff"/>
+      </g>
+
+      <!-- outputs -->
+      <rect x="660" y="15" width="200" height="58" rx="8" fill="#1a212c" stroke="#7ee787"/>
+      <text x="760" y="38" text-anchor="middle" fill="#dfe7f1" font-weight="bold">joint targets (29)</text>
+      <text x="760" y="56" text-anchor="middle" fill="#9fb0c3" font-size="11">→ PD control @ 50 Hz — deployable</text>
+      <path d="M560 44 L 660 44" stroke="#7ee787" stroke-width="2" fill="none"/>
+      <text x="760" y="120" text-anchor="middle" fill="#9fb0c3" font-size="12">F, B, critics, D exist only</text>
+      <text x="760" y="138" text-anchor="middle" fill="#9fb0c3" font-size="12">to train the actor + encode prompts;</text>
+      <text x="760" y="156" text-anchor="middle" fill="#9fb0c3" font-size="12">the robot runs the actor alone.</text>
+      <text x="90" y="415" fill="#ffa657" font-size="12">dashed = privileged (sim-only) input</text>
+    </svg>
+    <div class="caption">Who sees what. The actor's input (state + last_action + history_actor + z = 721 dims) is exactly what a real G1 can measure onboard — that's the asymmetric-learning trick.</div>
+  </div>
+
+  <h3>Architecture notes</h3>
+  <ul>
+    <li><strong>Residual MLPs</strong>: F, actor, and critics use pre-LayerNorm residual blocks (<code>x + Mish(Linear(LN(x)))</code>) at width 2048, depth 6,
+    with two-tower input embeddings — one tower embeds (obs, z), the other (obs, action) or obs — concatenated into the trunk
+    <span class="filetag">agents/nn_models.py:429-537</span>.</li>
+    <li><strong>Ensembles without loops</strong>: F and the critics use 2 parallel members implemented as batched matmuls
+    (<code>DenseParallel</code>, one <code>baddbmm</code> for both members) <span class="filetag">agents/nn_models.py:545-601</span>.
+    Ensemble disagreement later becomes a pessimism signal (§4.5).</li>
+    <li><strong>B is deliberately tiny</strong> (one hidden layer of 256): a low-capacity state encoder regularizes the representation,
+    and it's trained with a 30× smaller learning rate (1e-5 vs 3e-4) than F.</li>
+    <li><strong>Observation normalization</strong> is BatchNorm (affine-free, momentum 0.01) per obs key, updated during training and frozen into eval mode
+    for inference and ONNX export <span class="filetag">agents/normalizers.py</span>.</li>
+    <li><strong>Action distribution</strong>: tanh mean + truncated Gaussian, σ fixed at 0.05, exploration noise clipped at 0.3 — TD3-style smoothing rather
+    than learned entropy.</li>
+  </ul>
+</section>
+
+<!-- ================================================================ -->
+<section id="training">
+  <h2><span class="secno">4</span>Training — FB-CPR with auxiliary rewards</h2>
+
+  <p>There is <strong>no task reward anywhere in training</strong>. The env's reward channel exists only as unscaled penalty diagnostics.
+  Learning is driven by three signals: the FB consistency objective (self-supervised), a discriminator that anchors behavior to human data
+  (imitation), and auxiliary penalties (hardware sanity). One <code>agent.update()</code>
+  <span class="filetag">agents/fb_cpr_aux/agent.py:83-210</span> runs five loss updates in order:</p>
+
+  <div class="diagram">
+    <svg viewBox="0 0 900 260" font-family="sans-serif" font-size="13">
+      <rect x="10" y="90" width="150" height="70" rx="8" fill="#1a212c" stroke="#58a6ff"/>
+      <text x="85" y="118" text-anchor="middle" fill="#dfe7f1" font-weight="bold">replay batch</text>
+      <text x="85" y="136" text-anchor="middle" fill="#9fb0c3" font-size="11">1024 online transitions</text>
+      <rect x="10" y="175" width="150" height="70" rx="8" fill="#1a212c" stroke="#7ee787"/>
+      <text x="85" y="203" text-anchor="middle" fill="#dfe7f1" font-weight="bold">expert batch</text>
+      <text x="85" y="221" text-anchor="middle" fill="#9fb0c3" font-size="11">1024 steps of 8-frame windows</text>
+
+      <g>
+        <rect x="230" y="10" width="130" height="52" rx="8" fill="#202a38" stroke="#d2a8ff" stroke-width="2"/>
+        <text x="295" y="32" text-anchor="middle" fill="#dfe7f1" font-weight="bold">① Discriminator</text>
+        <text x="295" y="50" text-anchor="middle" fill="#9fb0c3" font-size="11">expert vs policy</text>
+        <rect x="230" y="72" width="130" height="52" rx="8" fill="#202a38" stroke="#58a6ff" stroke-width="2"/>
+        <text x="295" y="94" text-anchor="middle" fill="#dfe7f1" font-weight="bold">② FB loss</text>
+        <text x="295" y="112" text-anchor="middle" fill="#9fb0c3" font-size="11">M ≈ F·B TD + ortho</text>
+        <rect x="230" y="134" width="130" height="52" rx="8" fill="#202a38" stroke="#ffa657" stroke-width="2"/>
+        <text x="295" y="156" text-anchor="middle" fill="#dfe7f1" font-weight="bold">③ Critic</text>
+        <text x="295" y="174" text-anchor="middle" fill="#9fb0c3" font-size="11">TD on log D/(1−D)</text>
+        <rect x="230" y="196" width="130" height="52" rx="8" fill="#202a38" stroke="#ffa657" stroke-width="2"/>
+        <text x="295" y="218" text-anchor="middle" fill="#dfe7f1" font-weight="bold">④ Aux critic</text>
+        <text x="295" y="236" text-anchor="middle" fill="#9fb0c3" font-size="11">TD on penalty sum</text>
+      </g>
+
+      <rect x="440" y="72" width="150" height="114" rx="8" fill="#202a38" stroke="#ff7b72" stroke-width="2.5"/>
+      <text x="515" y="102" text-anchor="middle" fill="#dfe7f1" font-weight="bold">⑤ Actor</text>
+      <text x="515" y="124" text-anchor="middle" fill="#9fb0c3" font-size="11">maximize Q_fb</text>
+      <text x="515" y="141" text-anchor="middle" fill="#9fb0c3" font-size="11">+ 0.05·Q_disc</text>
+      <text x="515" y="158" text-anchor="middle" fill="#9fb0c3" font-size="11">+ 0.02·Q_aux</text>
+      <text x="515" y="175" text-anchor="middle" fill="#9fb0c3" font-size="11">(pessimistic ensembles)</text>
+
+      <rect x="680" y="72" width="200" height="114" rx="8" fill="#1a212c" stroke="#2c3a4e"/>
+      <text x="780" y="100" text-anchor="middle" fill="#dfe7f1" font-weight="bold">soft target updates</text>
+      <text x="780" y="122" text-anchor="middle" fill="#9fb0c3" font-size="11">F,B: τ=0.01 · critics: τ=0.005</text>
+      <text x="780" y="150" text-anchor="middle" fill="#9fb0c3" font-size="11">z_buffer ← batch z's</text>
+      <text x="780" y="168" text-anchor="middle" fill="#9fb0c3" font-size="11">(rollouts replay training z's)</text>
+
+      <g stroke="#4a5a72" stroke-width="1.6" fill="none">
+        <path d="M160 110 L 230 36"/><path d="M160 120 L 230 98"/><path d="M160 135 L 230 160"/><path d="M160 145 L 230 222"/>
+        <path d="M160 205 L 230 46"/><path d="M160 212 L 230 106"/>
+        <path d="M360 98 L 440 118"/><path d="M360 160 L 440 138"/><path d="M360 222 L 440 158"/><path d="M360 36 L 440 108"/>
+        <path d="M590 129 L 680 129"/>
+      </g>
+    </svg>
+    <div class="caption">One update step. Every update touches a fresh mixed distribution of z's (see 4.2), so all networks stay consistent across the whole sphere.</div>
+  </div>
+
+  <h3 id="loss-fb">4.1 The FB loss — learning the measure</h3>
+  <p>For a batch of transitions (s, a, s′) with contexts z, form the batch-outer-product matrix
+  <code>M = F(s,a,z) Bᵀ(s′)</code> and regress it toward its bootstrapped target
+  <span class="filetag">agents/fb/agent.py:216-297</span>:</p>
+  <pre><code>diff        = M − γ · target_M            # γ = 0.98, target from target nets + next actor action
+fb_offdiag  = ½ ‖diff ∘ (1−I)‖² / N       # i≠j pairs: pure TD consistency of the measure
+fb_diag     = − mean(diag(diff))          # i=i pairs: "+1 probability mass at the observed s′"
+fb_loss     = fb_offdiag + fb_diag + 100 · orthonormality(B)</code></pre>
+  <p>The orthonormality term pushes <code>E[B Bᵀ] → I</code>, keeping B's features spread out so distinct behaviors get distinct coordinates —
+  this is what makes the latent space well-conditioned for prompting.</p>
+
+  <h3 id="loss-z">4.2 The z distribution — mixed, relabeled, replayed</h3>
+  <p>Which z's do the losses see? Per batch element, a three-way mixture <span class="filetag">agents/fb_cpr/agent.py:126-150</span>:</p>
+  <table>
+    <tr><th>Probability</th><th>Source</th><th>Meaning</th></tr>
+    <tr><td>0.6</td><td>B-encoding of a random <strong>expert</strong> 8-frame window</td><td>train hardest where human behavior lives</td></tr>
+    <tr><td>0.2</td><td>B-encoding of a random <strong>replay</strong> next-state ("goal")</td><td>cover reachable robot states</td></tr>
+    <tr><td>0.2</td><td>uniform on the sphere</td><td>cover everything else</td></tr>
+  </table>
+  <p>Then <strong>relabeling</strong>: with probability 0.8 the transition's original rollout z is replaced by this fresh z
+  — FB losses are valid off-policy for any z, so one env transition trains many implied tasks. The same mixed z's are pushed into a
+  ring buffer (<code>z_buffer</code>, 8192 entries) that the <em>rollout</em> side samples from, closing the loop between the training
+  distribution and the behavior distribution.</p>
+
+  <h3 id="loss-cpr">4.3 CPR — the discriminator that keeps it human</h3>
+  <p>Pure FB training would explore arbitrary (often un-humanlike) behaviors. FB-CPR adds a z-<em>conditioned</em> GAN:
+  the discriminator gets (state, z) pairs — expert states paired with <em>their own</em> B-encoding vs. policy states paired with their rollout z —
+  and is trained with logistic loss plus a WGAN-style gradient penalty (coef 10) <span class="filetag">agents/fb_cpr/agent.py:271-365</span>.
+  Its logit becomes a reward <code>log D/(1−D)</code> for the critic (③). Intuition: <em>"when prompted with a human motion's z,
+  does the policy's state distribution actually look like that motion?"</em></p>
+
+  <h3 id="loss-aux">4.4 Auxiliary rewards — the sim-to-real seasoning</h3>
+  <p>Eight penalty terms are computed by the env every step, combined with hand-set scales, EMA-normalized, and given their own critic (④),
+  which enters the actor loss with a small coefficient (0.02) <span class="filetag">agents/fb_cpr_aux/agent.py:156-167</span>:</p>
+  <table>
+    <tr><th>Penalty</th><th>Scale</th><th>Purpose</th></tr>
+    <tr><td><code>limits_dof_pos</code></td><td>−10.0</td><td>stay away from joint limits</td></tr>
+    <tr><td><code>penalty_ankle_roll</code></td><td>−4.0</td><td>flat feet</td></tr>
+    <tr><td><code>penalty_slippage</code></td><td>−2.0</td><td>no foot skating</td></tr>
+    <tr><td><code>penalty_undesired_contact</code></td><td>−1.0</td><td>only feet touch ground</td></tr>
+    <tr><td><code>penalty_feet_ori</code></td><td>−0.4</td><td>foot orientation</td></tr>
+    <tr><td><code>penalty_action_rate</code></td><td>−0.1</td><td>smooth actions</td></tr>
+    <tr><td><code>penalty_torques</code>, <code>limits_torque</code></td><td>0.0</td><td>defined but disabled</td></tr>
+  </table>
+
+  <h3 id="loss-actor">4.5 The actor loss — three Q's, pessimistically</h3>
+  <pre><code>Q_fb   = pessimistic( F(s,a,z) · z )        # the task term: do what z says
+Q_disc = pessimistic( critic(s,z,a) )       # look human while doing it
+Q_aux  = pessimistic( aux_critic(s,z,a) )   # be gentle on hardware
+w      = |Q_fb|.mean().detach()             # auto-scales the regularizers
+
+actor_loss = −Q_fb − 0.05·w·Q_disc − 0.02·w·Q_aux</code></pre>
+  <p>"Pessimistic" = ensemble mean minus 0.5 × mean pairwise disagreement of the 2 ensemble members
+  <span class="filetag">agents/fb/agent.py:328-343</span> — a cheap uncertainty penalty that discourages exploiting
+  over-estimated Q regions.</p>
+
+  <h3 id="rollout-z">4.6 What happens during rollouts</h3>
+  <p>1024 parallel envs collect data continuously. Each env's z refreshes every 100 steps (2 s) — sampled from the z_buffer, i.e. the training mix.
+  On top of that, at any moment <strong>half the envs are "tracking" an expert clip</strong>: they receive a 250-step-long per-timestep z schedule computed
+  by backward-mapping an expert window and smoothing over 8 frames <span class="filetag">agents/fb/agent.py:345-378</span>.
+  This seeds the buffer with on-manifold data the discriminator can anchor to.</p>
+</section>
+
+<!-- ================================================================ -->
+<section id="infra">
+  <h2><span class="secno">5</span>Infrastructure — the training factory</h2>
+
+  <div class="diagram">
+    <svg viewBox="0 0 900 400" font-family="sans-serif" font-size="13">
+      <!-- isaac -->
+      <rect x="15" y="20" width="270" height="160" rx="10" fill="#1a212c" stroke="#58a6ff" stroke-width="2"/>
+      <text x="150" y="45" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Isaac Sim (GPU)</text>
+      <text x="150" y="66" text-anchor="middle" fill="#9fb0c3" font-size="11">1024 × G1 robots · 200 Hz physics</text>
+      <text x="150" y="83" text-anchor="middle" fill="#9fb0c3" font-size="11">50 Hz control (decimation 4)</text>
+      <rect x="35" y="100" width="230" height="30" rx="6" fill="#202a38" stroke="#2c3a4e"/>
+      <text x="150" y="120" text-anchor="middle" fill="#9fb0c3" font-size="11">domain rand: friction·mass·CoM·pushes·noise</text>
+      <rect x="35" y="138" width="230" height="30" rx="6" fill="#202a38" stroke="#2c3a4e"/>
+      <text x="150" y="158" text-anchor="middle" fill="#9fb0c3" font-size="11">30% of resets: start lying down (get-up!)</text>
+
+      <!-- motion lib -->
+      <rect x="15" y="220" width="270" height="120" rx="10" fill="#1a212c" stroke="#7ee787" stroke-width="2"/>
+      <text x="150" y="245" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Motion library (GPU)</text>
+      <text x="150" y="266" text-anchor="middle" fill="#9fb0c3" font-size="11">862 LaFAN clips ≤10 s, retargeted to 29 DoF</text>
+      <text x="150" y="283" text-anchor="middle" fill="#9fb0c3" font-size="11">FK'd once, flat tensors, slerp lookup</text>
+      <text x="150" y="306" text-anchor="middle" fill="#9fb0c3" font-size="11">reset states · expert buffer · eval refs</text>
+      <text x="150" y="323" text-anchor="middle" fill="#9fb0c3" font-size="11">sampling ∝ 2^EMD (hard clips more often)</text>
+
+      <!-- buffers -->
+      <rect x="330" y="20" width="250" height="150" rx="10" fill="#1a212c" stroke="#ffa657" stroke-width="2"/>
+      <text x="455" y="45" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Replay buffer (GPU)</text>
+      <text x="455" y="66" text-anchor="middle" fill="#9fb0c3" font-size="11">trajectory layout: 5000 rows × 1024 envs</text>
+      <text x="455" y="83" text-anchor="middle" fill="#9fb0c3" font-size="11">= 5.12M transitions, ring over time</text>
+      <text x="455" y="104" text-anchor="middle" fill="#9fb0c3" font-size="11">stores obs, action, z, qpos/qvel,</text>
+      <text x="455" y="121" text-anchor="middle" fill="#9fb0c3" font-size="11">aux_rewards, step_count, flags</text>
+      <text x="455" y="146" text-anchor="middle" fill="#9fb0c3" font-size="11">samples contiguous 8-step windows</text>
+
+      <rect x="330" y="190" width="250" height="100" rx="10" fill="#1a212c" stroke="#7ee787" stroke-width="2"/>
+      <text x="455" y="215" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Expert slicer (GPU)</text>
+      <text x="455" y="236" text-anchor="middle" fill="#9fb0c3" font-size="11">862 clips → per-frame env-format obs</text>
+      <text x="455" y="253" text-anchor="middle" fill="#9fb0c3" font-size="11">immutable; EMD-prioritized sampling</text>
+      <text x="455" y="270" text-anchor="middle" fill="#9fb0c3" font-size="11">feeds discriminator + z encodings</text>
+
+      <!-- agent -->
+      <rect x="625" y="20" width="255" height="150" rx="10" fill="#1a212c" stroke="#ff7b72" stroke-width="2"/>
+      <text x="752" y="45" text-anchor="middle" fill="#dfe7f1" font-weight="bold">FBcprAux agent (GPU)</text>
+      <text x="752" y="66" text-anchor="middle" fill="#9fb0c3" font-size="11">every 1024 env steps:</text>
+      <text x="752" y="83" text-anchor="middle" fill="#9fb0c3" font-size="11">16 updates × batch 1024</text>
+      <text x="752" y="104" text-anchor="middle" fill="#9fb0c3" font-size="11">torch.compile on</text>
+      <text x="752" y="125" text-anchor="middle" fill="#9fb0c3" font-size="11">checkpoints every 9.6M steps</text>
+      <text x="752" y="142" text-anchor="middle" fill="#9fb0c3" font-size="11">(weights + optims + buffer, resumable)</text>
+
+      <!-- eval -->
+      <rect x="625" y="190" width="255" height="150" rx="10" fill="#1a212c" stroke="#d2a8ff" stroke-width="2"/>
+      <text x="752" y="215" text-anchor="middle" fill="#dfe7f1" font-weight="bold">Tracking eval (every 9.6M)</text>
+      <text x="752" y="236" text-anchor="middle" fill="#9fb0c3" font-size="11">reuses the SAME 1024 envs</text>
+      <text x="752" y="253" text-anchor="middle" fill="#9fb0c3" font-size="11">z per motion via B → rollout → compare</text>
+      <text x="752" y="274" text-anchor="middle" fill="#9fb0c3" font-size="11">EMD(joint-pos clouds, optimal transport)</text>
+      <text x="752" y="295" text-anchor="middle" fill="#9fb0c3" font-size="11">→ eval/emd metric (target &lt; 0.75)</text>
+      <text x="752" y="316" text-anchor="middle" fill="#9fb0c3" font-size="11">→ re-prioritizes motions ∝ 2^EMD</text>
+
+      <!-- arrows -->
+      <g stroke="#4a5a72" stroke-width="2" fill="none">
+        <path d="M285 95 L 330 95"/>
+        <path d="M150 180 L 150 220"/>
+        <path d="M285 265 L 330 245"/>
+        <path d="M580 95 L 625 95"/>
+        <path d="M580 240 L 625 240"/>
+        <path d="M752 170 L 752 190"/>
+        <path d="M625 300 C 400 380, 200 380, 150 340"/>
+      </g>
+      <text x="305" y="88" fill="#4a5a72" font-size="11">obs</text>
+      <text x="597" y="88" fill="#4a5a72" font-size="11">batch</text>
+      <text x="390" y="378" fill="#4a5a72" font-size="11">EMD priorities feed back into motion sampling</text>
+    </svg>
+    <div class="caption">Everything lives on one GPU: sim, buffers, expert data, networks. The training loop is a single Python process.</div>
+  </div>
+
+  <h3>5.1 Environment (HumanoidVerse on Isaac Sim)</h3>
+  <ul>
+    <li><strong>Robot</strong>: Unitree G1, 29 actuated DoF (12 leg + 3 waist + 14 arm), "hard waist" variant (waist PD 300/5).
+    Actions are joint-position offsets: <code>a·0.25</code> added to default pose, implicit PD at 50 Hz control / 200 Hz physics
+    <span class="filetag">config/robot/g1/g1_29dof_hard_waist.yaml</span>.</li>
+    <li><strong>No failure terminations at all</strong> — asserted off in code <span class="filetag">agents/envs/humanoidverse_isaac.py:699-706</span>.
+    Episodes only time out (10 s = 500 steps). Falling isn't a failure; it's a state the policy must learn to leave. Combined with
+    <strong>lie-down initialization</strong> (30% of resets start lying on the floor), this is how get-up behavior emerges without a get-up reward.</li>
+    <li><strong>Resets sample motion-library frames</strong>: each reset picks a clip (EMD-prioritized) and a random time, and sets the robot there —
+    the state distribution stays anchored to human-relevant configurations.</li>
+    <li><strong>Domain randomization</strong>: friction 0.5–1.25, link mass ×0.95–1.05, torso CoM ±2 cm, random velocity pushes every 1–3 s,
+    per-reset default-pose offsets ±0.02 rad, and per-key observation noise <span class="filetag">config/domain_rand/domain_rand.yaml</span>.</li>
+    <li><strong>One env per process</strong>: Isaac Sim's simulation context is a singleton, so train env and eval share the same 1024 instances —
+    the loop force-truncates episodes around evals and resets after.</li>
+  </ul>
+
+  <h3>5.2 Data plumbing</h3>
+  <ul>
+    <li><strong>Trajectory replay buffer</strong>: a 2-D ring <code>[5000 time-rows × 1024 envs]</code> on GPU. Sampling reconstructs episode
+    boundaries from the truncation flags and returns contiguous 8-step windows <span class="filetag">agents/buffers/trajectory.py</span>.
+    <code>qpos/qvel</code> are stored per step — this is what later lets <em>reward inference</em> relabel old transitions with brand-new rewards in MuJoCo.</li>
+    <li><strong>Expert slicer</strong>: the 862 clips converted once into env-format observations (with zeroed actions), sampled as 8-frame windows,
+    with per-clip priorities.</li>
+    <li><strong>Motion library</strong>: all clips FK-processed in parallel workers at startup and stored as flat GPU tensors; any (clip, time) query
+    returns an interpolated reference state <span class="filetag">utils/motion_lib/motion_lib_base.py</span>.</li>
+  </ul>
+
+  <h3>5.3 The loop, by the numbers</h3>
+  <table>
+    <tr><th>Knob</th><th>Value</th><th>Note</th></tr>
+    <tr><td>total env steps</td><td>384 M</td><td>≈ 375k loop iterations × 1024 envs</td></tr>
+    <tr><td>seed phase</td><td>10,240 steps</td><td>uniform random actions</td></tr>
+    <tr><td>update cadence</td><td>16 updates / 1024 env steps</td><td>batch 1024 replay + 1024 expert each</td></tr>
+    <tr><td>eval + checkpoint</td><td>every 9.6 M steps</td><td>tracking EMD on all 862 clips</td></tr>
+    <tr><td>curriculum</td><td>sampling ∝ 2^clamp(EMD)</td><td>badly-tracked clips get reset+expert attention</td></tr>
+    <tr><td>quality bar</td><td>eval/emd &lt; 0.75</td><td>after 50–100 M steps (README)</td></tr>
+  </table>
+
+  <h3>5.4 Config &amp; experiment system</h3>
+  <p>Two config worlds are bridged <span class="filetag">agents/envs/humanoidverse_isaac.py:626-717</span>:
+  the <strong>agent side</strong> is typed pydantic (<code>TrainConfig</code> → nested agent/model/archi configs, tagged unions on <code>name</code>),
+  while the <strong>env side</strong> is Hydra/OmegaConf (<code>exp/bfm_zero/bfm_zero.yaml</code> composing env, simulator, robot, obs, rewards,
+  domain_rand, terrain groups). The pydantic env config carries a list of <code>hydra_overrides</code> and composes the Hydra config programmatically —
+  so a single JSON-serializable <code>TrainConfig</code> reproduces the entire run, and it's dumped into <code>work_dir/config.json</code> which the
+  inference scripts read back. Checkpoints contain model safetensors, optimizer state, obs-space metadata, the replay buffer (HDF5), and a step counter —
+  training resumes automatically if the work dir has one.</p>
+
+  <h3>5.5 Simulator abstraction</h3>
+  <p>Envs code against a <code>BaseSimulator</code> interface with interchangeable backends: <strong>IsaacSim</strong> (vectorized GPU training),
+  <strong>MuJoCo</strong> (single-env CPU, explicit torques — used for sim2sim verification and reward relabeling), plus legacy isaacgym/genesis
+  <span class="filetag">humanoidverse/simulator/</span>. Because the buffer stores MuJoCo-convention qpos/qvel, an Isaac-trained rollout is directly
+  replayable in MuJoCo — that's the sim2sim bridge.</p>
+</section>
+
+<!-- ================================================================ -->
+<section id="inference">
+  <h2><span class="secno">6</span>Prompting the model — inference as z arithmetic</h2>
+
+  <p>After training, three scripts show the three prompt types. All of them just compute a z (or a z sequence) and run
+  <code>action = model.act(obs, z, mean=True)</code>.</p>
+
+  <div class="grid2">
+    <div class="card">
+      <h4>6.1 Tracking — z<sub>t</sub> schedule</h4>
+      <p><code>z_t = project_z( mean of B over the next frames of the clip )</code>. The policy is stepped with a per-frame z sequence;
+      each z says "be at the next frame of this motion." Exports <code>zs_&#123;id&#125;.pkl</code>.
+      <span class="filetag">tracking_inference.py</span></p>
+    </div>
+    <div class="card">
+      <h4>6.2 Goal reaching — one z</h4>
+      <p><code>z = project_z( B(goal frame) )</code> with velocities zeroed (a goal is a static pose). Goal frames come from
+      <code>goal_frames_lafan29dof.json</code>. One fixed z drives the robot into the pose — including getting up first if it starts lying down.
+      <span class="filetag">goal_inference.py</span></p>
+    </div>
+    <div class="card">
+      <h4>6.3 Reward prompting — z from data</h4>
+      <p>Sample 150k stored transitions, relabel each with the new reward r (computed analytically in MuJoCo from stored qpos/qvel — no simulation),
+      then <code>z = project_z( Σᵢ softmax(10·r)ᵢ · rᵢ · B(s′ᵢ) )</code> — the FB reward embedding, softmax-tilted toward high-reward states.
+      Tasks like <code>move-ego-0-0.7</code>, <code>raisearms-l-l</code>, <code>crouch-0.25</code>, <code>sitonground</code>.
+      <span class="filetag">reward_inference.py · envs/g1_env_helper/</span></p>
+    </div>
+    <div class="card">
+      <h4>ONNX export — the deploy artifact</h4>
+      <p>All three scripts export the actor (with BatchNorm normalizers baked in) as a single-input ONNX graph:
+      <code>actor_obs</code> = [state 64 | last_action 29 | history 372 | z 256] = 721 dims → <code>action</code> (29).
+      Deployment = run this graph at 50 Hz and feed it a z from any of the three encoders.
+      <span class="filetag">utils/helpers.py:240-288</span></p>
+    </div>
+  </div>
+
+  <div class="callout green">
+    <span class="label">Why this matters</span>
+    Notice what is <em>not</em> needed at inference: no fine-tuning, no reward shaping, no planning, no optimization loop (the softmax-weighted sum
+    is a single pass over stored data). The heavy lifting was moved into pretraining — exactly the "foundation model" trade.
+    Few-shot adaptation (optimizing z directly against a task) is also possible since the prompt space is a smooth 256-d sphere.
+  </div>
+
+  <h3>Putting it all together</h3>
+  <p>The complete life of the system:</p>
+  <ol>
+    <li><strong>Pretrain once</strong> (384M steps, unsupervised): FB losses build a task-universal representation; the CPR discriminator anchors it to
+    862 human motion clips; aux penalties and domain randomization keep it deployable. → <code>eval/emd &lt; 0.75</code>.</li>
+    <li><strong>Prompt</strong>: encode a motion / goal / reward into z with the backward map (three different recipes, same space).</li>
+    <li><strong>Deploy</strong>: export the actor to ONNX, stream z (fixed or scheduled) alongside 50 Hz proprioception on the real G1
+    (<code>deploy</code> branch of the repo).</li>
+  </ol>
+
+  <img class="figure" src="assets/training_curve.png" alt="BFM-Zero training curve — eval EMD decreasing over training steps" style="max-width:520px">
+
+  <p style="text-align:center"><a href="setup.html"><strong>→ Continue to the Practical Setup Guide</strong></a> — install, dataset, launch commands, and the pitfalls we hit.</p>
+</section>
+
+</main>
+
+<footer>
+  Unofficial explainer, written from a close reading of the <a href="https://github.com/LeCAR-Lab/BFM-Zero">BFM-Zero source code</a> (file references throughout).
+  Not affiliated with LeCAR Lab or Meta. · Paper: <a href="https://arxiv.org/abs/2511.04131">arXiv:2511.04131</a> ·
+  Official page: <a href="https://lecar-lab.github.io/BFM-Zero/">lecar-lab.github.io/BFM-Zero</a>
+</footer>
+
+</body>
+</html>

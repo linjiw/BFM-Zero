@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Practical Setup Guide — BFM-Zero Explained</title>
+<meta name="description" content="Step-by-step guide to installing BFM-Zero, fetching the LaFAN dataset, and launching training.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<nav class="topnav">
+  <div class="topnav-inner">
+    <a class="brand" href="index.html"><img src="assets/logo.png" alt=""> BFM-Zero Explained</a>
+    <a class="navlink" href="index.html#overview">Overview</a>
+    <a class="navlink" href="index.html#fb">FB Theory</a>
+    <a class="navlink" href="index.html#model">Model</a>
+    <a class="navlink" href="index.html#training">Training</a>
+    <a class="navlink" href="index.html#infra">Infrastructure</a>
+    <a class="navlink" href="index.html#inference">Inference</a>
+    <a class="navlink" href="setup.html"><strong>Setup Guide</strong></a>
+  </div>
+</nav>
+
+<div class="hero">
+  <h1>Practical Setup Guide</h1>
+  <p class="sub">From a fresh clone to a running training job — including the pitfalls that aren't in the README.</p>
+</div>
+
+<main>
+
+<section id="requirements">
+  <h2><span class="secno">1</span>Requirements</h2>
+  <ul>
+    <li><strong>Python 3.10</strong> — pinned exactly (<code>requires-python = "==3.10.*"</code>); <code>uv</code> fetches it automatically.</li>
+    <li><strong>Linux + CUDA GPU</strong> — Isaac Sim 4.5 / Isaac Lab 2.0.2 are Linux-only pip installs. The full default training config wants a large GPU (it was tuned on data-center cards); the repo roadmap lists an RTX 4090 config as upcoming.</li>
+    <li><strong>~20 GB disk for the venv</strong> — Isaac Sim alone dominates; the uv cache doubles this on first sync.</li>
+    <li><strong>MuJoCo fallback</strong> — inference scripts accept <code>--simulator mujoco</code> and run without Isaac; training itself targets Isaac Sim.</li>
+  </ul>
+</section>
+
+<section id="install">
+  <h2><span class="secno">2</span>Install</h2>
+  <pre><code># 1. clone
+git clone https://github.com/LeCAR-Lab/BFM-Zero.git
+cd BFM-Zero
+
+# 2. install uv (package manager used by this repo)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 3. install everything (Python 3.10 + Isaac Sim + torch + ...)
+uv sync</code></pre>
+
+  <div class="callout orange">
+    <span class="label">Pitfall</span>
+    <code>uv sync</code> may rewrite <code>uv.lock</code> (platform-marker churn, e.g. darwin markers). If you don't intend to change dependencies, restore it afterwards with <code>git checkout uv.lock</code>.
+  </div>
+
+  <div class="callout orange">
+    <span class="label">Pitfall</span>
+    Isaac Sim requires accepting the Omniverse EULA. Non-interactive runs (CI, background jobs) need
+    <code>OMNI_KIT_ACCEPT_EULA=YES</code> in the environment or the app launcher will block.
+  </div>
+</section>
+
+<section id="data">
+  <h2><span class="secno">3</span>Dataset</h2>
+  <p>Two pickles of retargeted <strong>LaFAN</strong> motion data, tracked with Git LFS, expected in <code>humanoidverse/data/</code>:</p>
+  <table>
+    <tr><th>File</th><th>Purpose</th><th>Contents</th></tr>
+    <tr><td><code>lafan_29dof_10s-clipped.pkl</code></td><td><strong>Training</strong> (this is the <code>lafan_tail_path</code> in the train config)</td><td>862 clips, each ≤10 s, retargeted to the G1's 29 DoF</td></tr>
+    <tr><td><code>lafan_29dof.pkl</code></td><td><strong>Evaluation / inference</strong> (tracking, goal frames)</td><td>Full-length LaFAN sequences</td></tr>
+  </table>
+  <p>Each clip is a dict with keys <code>root_trans_offset</code>, <code>pose_aa</code>, <code>dof</code>, <code>root_rot</code>, <code>smpl_joints</code>, <code>fps</code>, <code>motion_name</code>.</p>
+
+  <div class="callout red">
+    <span class="label">Known issue</span>
+    The GitHub repo's <strong>LFS budget is exhausted</strong> — <code>git lfs pull</code> fails with
+    <em>"This repository exceeded its LFS budget"</em>. Download from the HuggingFace mirror instead:
+  </div>
+  <pre><code>cd humanoidverse/data
+curl -LO https://huggingface.co/LeCAR-Lab/BFM-Zero/resolve/main/data/lafan_29dof.pkl
+curl -LO https://huggingface.co/LeCAR-Lab/BFM-Zero/resolve/main/data/lafan_29dof_10s-clipped.pkl</code></pre>
+</section>
+
+<section id="launch">
+  <h2><span class="secno">4</span>Launch training</h2>
+  <pre><code>OMNI_KIT_ACCEPT_EULA=YES uv run python -m humanoidverse.train</code></pre>
+  <p>There is no CLI config surface — the entire run configuration is the <code>TrainConfig</code> literal inside
+  <code>train_bfm_zero()</code> (<span class="filetag">humanoidverse/train.py</span>). To change anything (env count, work dir, wandb), edit that function or write your own launcher that constructs a <code>TrainConfig</code> and calls <code>cfg.build().train()</code>.</p>
+
+  <h3>What to expect</h3>
+  <ul>
+    <li>Startup takes minutes: Isaac Sim boot, then the motion library loads all 862 clips <em>onto the GPU</em>.</li>
+    <li>Progress prints as metric dicts every <code>log_every_updates</code> env steps; also logged to <code>results/.../train_log.txt</code> (CSV).</li>
+    <li>Checkpoints + replay buffer land in <code>results/bfmzero-isaac/checkpoint/</code> every 9.6M steps; training auto-resumes from a checkpoint dir if present.</li>
+    <li>The README's rule of thumb: after 50–100M env steps, <code>eval/emd</code> should drop below <strong>0.75</strong>.</li>
+  </ul>
+  <img class="figure" src="assets/training_curve.png" alt="Training curve: eval EMD decreasing over environment steps" style="max-width:520px">
+
+  <h3>Fitting on a smaller GPU</h3>
+  <ul>
+    <li>Reduce <code>online_parallel_envs</code> (default 1024) and <code>buffer_size</code> together — buffer capacity is stored per-env for the trajectory buffer.</li>
+    <li>Shrink the networks (<code>hidden_dim</code>, <code>hidden_layers</code> in the archi configs) for experimentation.</li>
+    <li>The motion library loads all clips to the env device; with little free VRAM even data loading OOMs — subset the training pickle if needed.</li>
+  </ul>
+
+  <div class="callout red">
+    <span class="label">Gotcha (verified)</span>
+    <strong>Keep <code>buffer_device="cuda"</code></strong> whenever the model is on CUDA. Despite the README hinting the buffer can live on CPU to save vRAM, expert-buffer samples are fed straight into the backward map with no device transfer
+    (<code>_sample_tracking_z</code> in <span class="filetag">agents/fb/agent.py</span>), so a CPU buffer + CUDA model crashes at the first expert rollout with a cross-device error when <code>rollout_expert_trajectories=True</code> (the default).
+  </div>
+</section>
+
+<section id="inference-quick">
+  <h2><span class="secno">5</span>Inference quick reference</h2>
+  <pre><code># motion tracking + ONNX export (+ comparison video)
+uv run python -m humanoidverse.tracking_inference \
+    --model_folder /path/to/model --data_path humanoidverse/data/lafan_29dof.pkl --save_mp4
+
+# goal reaching
+uv run python -m humanoidverse.goal_inference --model_folder /path/to/model --save_mp4
+
+# reward prompting (e.g. move-ego tasks)
+uv run python -m humanoidverse.reward_inference --model_folder /path/to/model --save_mp4</code></pre>
+  <ul>
+    <li><code>--model_folder</code> = the directory <em>containing</em> <code>checkpoint/</code> and <code>config.json</code>.</li>
+    <li><code>--simulator mujoco</code> runs everything without Isaac Sim — handy for visualization and sim2sim checks.</li>
+    <li>All three scripts export the policy to ONNX under <code>exported/</code>.</li>
+  </ul>
+  <p>For what these scripts actually compute, see <a href="index.html#inference">the inference section of the main page</a>.</p>
+</section>
+
+</main>
+
+<footer>
+  Unofficial explainer, built from reading the <a href="https://github.com/LeCAR-Lab/BFM-Zero">BFM-Zero source</a>.
+  Paper: <a href="https://arxiv.org/abs/2511.04131">arXiv:2511.04131</a> · Official site: <a href="https://lecar-lab.github.io/BFM-Zero/">lecar-lab.github.io/BFM-Zero</a>
+</footer>
+
+</body>
+</html>
