@@ -27,13 +27,17 @@ import torch
 
 @dataclasses.dataclass
 class RolloutRegret:
-    """Per-rollout regret diagnostics (all tensors shaped [batch])."""
+    """Per-rollout regret diagnostics (all tensors shaped [batch]).
+
+    horizon may be a scalar (uniform-boundary batches from RegretEstimator)
+    or a [batch] tensor (staggered segments from VectorRegretTracker).
+    """
 
     promise: torch.Tensor        # F(s0,a0,z)^T z, ensemble mean
     realized: torch.Tensor       # sum_t gamma^t B(s_{t+1})^T z (+ tail)
     regret: torch.Tensor         # promise - realized
     disagreement: torch.Tensor   # ensemble disagreement of the promise
-    horizon: int
+    horizon: "int | torch.Tensor"
     bootstrapped: bool
 
     def frontier_mask(self, regret_min: float, disagree_max: float) -> torch.Tensor:

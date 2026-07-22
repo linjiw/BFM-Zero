@@ -49,6 +49,7 @@ class FastTeacher:
         self.cfg = cfg
         self.mix = VMFMixture(cfg.d, cfg.n_components, cfg.kappa_max, cfg.seed)
         self._fitted = False
+        self.fit_count = 0  # increments on every successful refit
         self._z_arch = np.zeros((cfg.archive_size, cfg.d), dtype=np.float64)
         self._s_arch = np.zeros(cfg.archive_size, dtype=np.float64)
         self._n = 0
@@ -116,12 +117,20 @@ class FastTeacher:
             self._steps_since_fit = 0
         return phi
 
+    def tick(self, env_steps: int) -> None:
+        """Advance the refit clock without new segments (call every loop iter)."""
+        self._steps_since_fit += env_steps
+        if self._steps_since_fit >= self.cfg.refit_every and self._n >= 4 * self.cfg.n_components:
+            self.refit()
+            self._steps_since_fit = 0
+
     def refit(self) -> None:
         z = self._z_arch[: self._n]
         s = self._s_arch[: self._n]
         if (s > 0).sum() >= 4 * self.cfg.n_components:
             self.mix.fit(z, sample_weight=s)
             self._fitted = True
+            self.fit_count += 1
 
     # ---------- actuators ----------
     def sample_rollout_z(self, n: int, device: torch.device | str = "cpu") -> torch.Tensor:

@@ -61,7 +61,7 @@ include-package-data = true
 humanoidverse = ["config/**/*", "data/**/*"]
 
 [tool.setuptools.packages.find]
-include = ["humanoidverse*"]
+include = ["humanoidverse*", "socrates*"]
 
 [tool.uv]
 dev-dependencies = [

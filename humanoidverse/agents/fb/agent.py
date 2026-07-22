@@ -355,7 +355,10 @@ class FBAgent:
         # get mask for environmets where we need to change z
         if z is not None:
             mask_reset_z = step_count % self.cfg.train.update_z_every_step == 0
-            if self.cfg.train.use_mix_rollout and not self.z_buffer.empty():
+            if getattr(self, "external_z_sampler", None) is not None:
+                # SOCRATES teacher-steered prompts (socrates/integration.py)
+                new_z = self.external_z_sampler(z.shape[0])
+            elif self.cfg.train.use_mix_rollout and not self.z_buffer.empty():
                 new_z = self.z_buffer.sample(z.shape[0], device=self._model.device)
             else:
                 new_z = self._model.sample_z(z.shape[0], device=self._model.device)

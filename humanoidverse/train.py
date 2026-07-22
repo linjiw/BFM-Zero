@@ -45,6 +45,7 @@ from humanoidverse.agents.fb_cpr.agent import FBcprAgentConfig
 from humanoidverse.agents.fb_cpr_aux.agent import FBcprAuxAgentConfig
 from humanoidverse.agents.misc.loggers import CSVLogger
 from humanoidverse.agents.utils import EveryNStepsChecker, get_local_workdir, set_seed_everywhere
+from socrates.integration import SocratesRunConfig
 
 TRAIN_LOG_FILENAME = "train_log.txt"
 REWARD_EVAL_LOG_FILENAME = "reward_eval_log.csv"
@@ -122,6 +123,9 @@ class TrainConfig(BaseConfig):
     eval_every_steps: int = 1_000_000
 
     tags: dict = pydantic.Field(default_factory=lambda: {})
+
+    # SOCRATES latent-space curriculum (None = off, exact baseline behavior)
+    socrates: tp.Optional["SocratesRunConfig"] = None
 
     # exca
     infra: xk.TaskInfra = xk.TaskInfra(version="1")
@@ -311,6 +315,21 @@ class Workspace:
         if self.training_with_expert_data:
             replay_buffer["expert_slicer"] = expert_buffer
 
+        socrates_hook = None
+        if self.cfg.socrates is not None and self.cfg.socrates.enabled:
+            from socrates.integration import SocratesHook
+
+            socrates_hook = SocratesHook(
+                model=self.agent._model,
+                agent=self.agent,
+                num_envs=self.cfg.online_parallel_envs,
+                gamma=self.agent.cfg.train.discount,
+                cfg=self.cfg.socrates,
+                work_dir=self.work_dir,
+                start_after_steps=self.cfg.num_seed_steps,
+            )
+            print(f"SOCRATES hook enabled (start_after={socrates_hook.start_after})")
+
         print("Starting training")
         progb = tqdm(total=self.cfg.num_env_steps, disable=self.cfg.disable_tqdm)
         td, info = train_env.reset()
@@ -340,6 +359,9 @@ class Workspace:
             if (self.evaluate and eval_time_checker.check(t)) or (self.evaluate and t == self._checkpoint_time):
                 eval_metrics = self.eval(t, replay_buffer=replay_buffer)
                 eval_time_checker.update_last_step(t)
+                if socrates_hook is not None:
+                    # tracker state is invalid across the eval's env reset (D-1)
+                    socrates_hook.on_eval_boundary()
                 if uses_humanoidverse_eval:
                     # reset if there is a humanoidverse evaluation
                     td, info = train_env.reset()
@@ -420,6 +442,10 @@ class Workspace:
                     # TODO a bit hard-coded -- just to avoid moving stuff from cpu to cuda
                     if not isinstance(self.cfg.env, HumanoidVerseIsaacConfig):
                         action = action.cpu().detach().numpy()
+                if socrates_hook is not None:
+                    # obs here is the next state of the previous transition (D-3);
+                    # done is still the previous step's done at this point in the loop
+                    socrates_hook.on_loop_iteration(obs=obs, z=context, action=action, done_prev=done, t=t)
             new_td, new_reward, new_terminated, new_truncated, new_info = train_env.step(action)
 
             # we check if at the next iteration we will evaluate
@@ -511,6 +537,8 @@ class Workspace:
                     m_dict[k] = np.round(tmp.mean().item(), 6)
                 m_dict["duration [minutes]"] = (time.time() - start_time) / 60
                 m_dict["FPS"] = (1 if t == 0 else self.cfg.log_every_updates) / (time.time() - fps_start_time)
+                if socrates_hook is not None:
+                    m_dict.update(socrates_hook.metrics())
                 if self.cfg.use_wandb:
                     wandb.log(
                         {f"train/{k}": v for k, v in m_dict.items()},
