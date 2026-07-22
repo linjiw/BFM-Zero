@@ -42,6 +42,14 @@ class SocratesRunConfig(pydantic.BaseModel):
     safety fallback reset; steering resumes once the archive refills (~1 refit
     period). Envs with `context_length` set (nested history obs) are not
     supported — the hook refuses to construct (review finding R-2).
+
+    Known limitation (validation review): at expert-tracking rotations (every
+    rollout_expert_trajectories_length steps), envs LEAVING the tracking set
+    keep their last expert tracking-z until their next %update_z_every_step
+    refresh, so the archive contains some segments whose prompt is an expert
+    backward-embedding rather than a pool/uniform draw. These are valid
+    on-manifold prompts with genuine regret (same family as relabel z's), so
+    they are kept; filtering by tracking membership is a phase-2 option.
     """
 
     model_config = pydantic.ConfigDict(extra="forbid")  # match repo BaseConfig
@@ -222,6 +230,10 @@ class SocratesHook:
         self._pool_fit_count = -1  # teacher.fit_count the pool was built from
         self._pool_draws = 0       # cumulative rows served via external sampler
         self._installed = False
+        # collapse guard (design §3.2): median promise of segments closed while
+        # steering, vs the pre-install on-distribution baseline
+        self._promise_baseline: float | None = None
+        self._recent_promises: list[float] = []
         self._fallback = False
         self._pending_z: list[torch.Tensor] = []
         self._pending_rr: list[RolloutRegret] = []
@@ -237,6 +249,9 @@ class SocratesHook:
 
     def _install_sampler(self) -> None:
         if not self._installed and self.cfg.steer_rollouts and not self._fallback:
+            if self._promise_baseline is None and self._recent_promises:
+                self._promise_baseline = float(np.median(self._recent_promises))
+                self._recent_promises.clear()
             self.agent.external_z_sampler = self._sample_pool
             self._installed = True
 
@@ -273,9 +288,24 @@ class SocratesHook:
                     z_closed[finite], rr_f, disc_score=None, env_steps=0
                 )
                 self._window["phi_sum"] += float(phi.sum())
+                self._recent_promises.extend(rr_f.promise.detach().cpu().tolist())
+                if len(self._recent_promises) > 512:
+                    del self._recent_promises[:-512]
             if self.teacher._fitted:
                 self._refresh_pool_if_needed()
                 self._install_sampler()
+            # collapse guard (design §3.2): steered segments' promise falling
+            # far below the pre-install baseline signals a degenerate pool
+            if (
+                self._installed
+                and self._promise_baseline is not None
+                and abs(self._promise_baseline) > 1e-6
+                and len(self._recent_promises) >= 64
+            ):
+                cur = float(np.median(self._recent_promises))
+                if cur < 0.1 * self._promise_baseline:
+                    self._fallback = True
+                    self._uninstall_sampler()
         # safety valve
         tot = self._window["n_segments"] + self._window["n_nonfinite"]
         if tot > 200 and self._window["n_nonfinite"] / tot > self.cfg.fallback_nonfinite_frac:
@@ -307,6 +337,10 @@ class SocratesHook:
             "socrates/teacher_fitted": int(self.teacher._fitted),
             "socrates/pool_draws_total": self._pool_draws,
             "socrates/sampler_installed": int(self._installed),
+            "socrates/pool_promise_median": (
+                float(np.median(self._recent_promises)) if self._recent_promises else 0.0
+            ),
+            "socrates/promise_baseline": self._promise_baseline or 0.0,
             "socrates/fallback": int(self._fallback),
             "socrates/overhead_ms_per_iter": w["overhead_ms"] / max(w["n_iters"], 1),
             "socrates/archive_score_median": float(np.median(s)) if arch_n else 0.0,

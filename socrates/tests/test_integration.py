@@ -17,13 +17,19 @@ from socrates.integration import SocratesHook, SocratesRunConfig, VectorRegretTr
 
 
 class FakeModel:
-    """B(obs) = obs['state'][:, :d]; F(obs,z,a) = constant PROMISE_VEC per call;
-    act = zeros. Deterministic so segment math is checkable by hand."""
+    """B(obs) = obs['state'][:, :d]; F^T z = promise_val + drift*(call index);
+    act = zeros. Deterministic so segment math is checkable by hand.
 
-    def __init__(self, d=4, promise_val=2.0, n_parallel=2, device="cpu"):
+    promise_drift makes F time-varying: a regression that recomputes the
+    promise at segment CLOSE instead of capturing it at OPEN changes the
+    expected constants (validation-review condition 4).
+    """
+
+    def __init__(self, d=4, promise_val=2.0, n_parallel=2, device="cpu", promise_drift=0.0):
         self.d = d
         self.device = device
         self.promise_val = promise_val
+        self.promise_drift = promise_drift
         self.n_parallel = n_parallel
         self.cfg = types.SimpleNamespace(archi=types.SimpleNamespace(z_dim=d))
         self.n_forward_calls = 0
@@ -34,18 +40,19 @@ class FakeModel:
         return obs["state"][:, : self.d].clone()
 
     def forward_map(self, obs, z, action):
+        pv = self.promise_val + self.promise_drift * self.n_forward_calls
         self.n_forward_calls += 1
         n = z.shape[0]
-        # F^T z == promise_val for every row/member (z has norm sqrt(d)=2 -> F = pv*z/d)
-        F = (self.promise_val / self.d) * z.unsqueeze(0).expand(self.n_parallel, n, self.d)
+        # F^T z == pv for every row/member (z has norm sqrt(d) -> F = pv*z/d)
+        F = (pv / self.d) * z.unsqueeze(0).expand(self.n_parallel, n, self.d)
         return F.clone()
 
     def act(self, obs, z, mean=True):
         return torch.zeros(z.shape[0], 3)
 
 
-def _mk(E=3, d=4, gamma=0.5, min_len=2):
-    model = FakeModel(d=d)
+def _mk(E=3, d=4, gamma=0.5, min_len=2, promise_drift=0.0):
+    model = FakeModel(d=d, promise_drift=promise_drift)
     cfg = SocratesRunConfig(min_seg_len=min_len, z_change_tol=1e-6)
     tr = VectorRegretTracker(model, num_envs=E, gamma=gamma, cfg=cfg)
     return model, tr
@@ -66,9 +73,14 @@ def _z(E, d, seedrow):
 
 def test_segment_lifecycle_and_reward_indexing():
     """Two iterations same z, then a z switch: acc must be B1·z*γ^0 + B2·z*γ^1,
-    realized must add γ^2·tail; promise from segment start."""
+    realized must add γ^2·tail; promise captured at segment START.
+
+    promise_drift=1.0 makes F return 2.0 on its first call (segment open) and
+    3.0/4.0/... later — so the assertions below FAIL if the implementation
+    recomputes the promise at close (call #2) or uses the tail call's value.
+    """
     E, d, gamma = 1, 4, 0.5
-    model, tr = _mk(E=E, d=d, gamma=gamma, min_len=2)
+    model, tr = _mk(E=E, d=d, gamma=gamma, min_len=2, promise_drift=1.0)
     z1 = _z(E, d, 0)  # e0 -> z on axis 0, magnitude 2
     a = torch.zeros(E, 3)
     done = torch.zeros(E, dtype=torch.bool)
@@ -88,15 +100,16 @@ def test_segment_lifecycle_and_reward_indexing():
     assert torch.allclose(tr.acc, torch.tensor([11.0])), tr.acc
 
     # iter 4: z switches. First credit B·z_old = 7*2=14 at γ^2 -> acc = 14.5;
-    # then close with tail: realized = 14.5 + γ^3 * promise_val(=2)
+    # then close with tail. F-call ledger: call#0 = open (pv=2.0, the promise),
+    # call#1 = tail (pv=3.0). realized = 14.5 + γ^3 * 3.0; promise stays 2.0.
     z2 = _z(E, d, 1)
     out = tr.update(_obs(E, d, 7.0), z2, a, done)
     assert out is not None
     rr, z_closed = out
     assert torch.allclose(z_closed, z1)
-    exp_realized = 14.5 + (gamma ** 3) * 2.0
+    exp_realized = 14.5 + (gamma ** 3) * 3.0
     assert torch.allclose(rr.realized, torch.tensor([exp_realized])), rr.realized
-    assert torch.allclose(rr.promise, torch.tensor([2.0]))
+    assert torch.allclose(rr.promise, torch.tensor([2.0])), "promise must be captured at OPEN, not recomputed"
     assert torch.allclose(rr.regret, torch.tensor([2.0 - exp_realized]))
     assert rr.horizon.item() == 3
     # new segment opened under z2
@@ -168,6 +181,39 @@ def test_hook_noop_before_start_and_fallback_uninstalls():
     hook._fallback = True
     hook._uninstall_sampler()
     assert agent.external_z_sampler is None
+
+
+def test_collapse_guard_trips_on_promise_drop():
+    """If steered segments' median promise falls below 10% of the pre-install
+    baseline, the guard must trip fallback and uninstall the sampler."""
+    E, d = 4, 4
+    model = FakeModel(d=d, promise_val=100.0)
+    cfg = SocratesRunConfig(min_seg_len=1, pool_size=8, n_components=2,
+                            refit_every_env_steps=E * 2, archive_size=512)
+    agent = types.SimpleNamespace(external_z_sampler=None)
+    hook = SocratesHook(model, agent, num_envs=E, gamma=0.5, cfg=cfg,
+                        work_dir="/tmp", start_after_steps=0)
+    rng = np.random.default_rng(1)
+    done = np.zeros(E, dtype=bool)
+    a = np.zeros((E, 3), dtype=np.float32)
+
+    def z_batch():
+        zr = torch.as_tensor(rng.standard_normal((E, d)), dtype=torch.float32)
+        return float(np.sqrt(d)) * torch.nn.functional.normalize(zr, dim=-1)
+
+    # phase 1: healthy promises -> teacher fits, sampler installs, baseline set
+    for i in range(30):
+        hook.on_loop_iteration(_obs(E, d, 0.1), z_batch(), a, done, t=i * E)
+    assert hook._installed and hook._promise_baseline is not None
+    assert hook._promise_baseline > 50.0
+    # phase 2: promises collapse two orders of magnitude
+    model.promise_val = 0.5
+    for i in range(30, 80):
+        hook.on_loop_iteration(_obs(E, d, 0.1), z_batch(), a, done, t=i * E)
+        if hook._fallback:
+            break
+    assert hook._fallback, "collapse guard did not trip"
+    assert agent.external_z_sampler is None, "sampler not uninstalled on fallback"
 
 
 def test_hook_end_to_end_fits_teacher_and_installs_pool():

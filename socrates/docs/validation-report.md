@@ -1,11 +1,29 @@
 # Validation report: SOCRATES training-loop integration
 
 Date: 2026-07-22 · Gate: design → implementation → **validation** · Verdict: **VALIDATION-READY**
+(independent validation reviewer concurred: VALIDATION-READY with 4 conditions — all addressed, see §Conditions)
 
-Process note: design review and repo-fidelity review ran as independent reviewer
-passes (repo-fidelity delivered a full report; design/correctness reviewers were
-cut off by infrastructure timeouts — their partial findings plus a lead
-re-derivation of each open question are folded in below).
+Process note: design review, repo-fidelity review, and validation review ran as
+independent reviewer passes (repo-fidelity and validation delivered full
+reports; design/correctness reviewers were cut off by infrastructure timeouts —
+their partial findings plus a lead re-derivation of each open question are
+folded in below).
+
+## Independent validation-review highlights (beyond the lead's checks)
+- Reconciled every telemetry number analytically, including a subtlety the lead
+  missed: `torch.randint` samples tracking envs **with replacement**, so the
+  expected distinct-tracking-env count is ~6.45 (observed exactly 6 then 7
+  after rotation) — n_dropped_short deltas fit perfectly.
+- Confirmed tracking-z churn does NOT contaminate the archive (1-step segments
+  all short-dropped), but found a **stale-tracking-z leak**: envs leaving the
+  tracking set at a rotation keep an expert tracking-z until their next refresh
+  (~3-4 of window 6's segments). Kept as documented limitation (valid
+  on-manifold prompts, genuine regret); filtering is a phase-2 option.
+- V-2 strict same-seed float-tolerance comparison vs a pre-patch checkout was
+  NOT run (code-inspection + runtime no-op evidence only) — recorded as an
+  open hardening item, to run only if byte-identity is ever contested.
+- Overhead re-estimated at ~4.3% of smoke step time (above the 3% design
+  target, below the 10% abort bar; un-synced perf_counter — approximate).
 
 ## V-1 Unit tests — PASS
 `socrates/tests/test_integration.py` (6) + `test_socrates.py` (10), all passing.
@@ -65,9 +83,25 @@ n_dropped_short grows ≈ 240-350/window ≈ 8 tracking envs × 50 iters ✓.
 | R-3 GPU syncs (MINOR) | accepted for phase 1; counters→tensor batching listed as A/B-phase TODO | — |
 | R-7 num_parallel=1 (NIT) | constructor guard raises | integration.py |
 
+## Conditions from the validation reviewer — resolution
+1. **Steering-usage evidence** → CLOSED: `pool_draws_total` +
+   `sampler_installed` metrics added; re-run shows 800 draws/window post-fit
+   (= every z-refresh request served from the pool).
+2. **Pool-collapse guard + pool_promise_median** → CLOSED: implemented
+   (baseline = median promise pre-install; trip at <10% of baseline;
+   `test_collapse_guard_trips_on_promise_drop` covers it) and both metrics
+   logged.
+3. **Stale-tracking-z leak** → documented in SocratesRunConfig docstring;
+   phase-2 filtering option noted.
+4. **Time-varying fake-F** → CLOSED: FakeModel gained `promise_drift`; the
+   lifecycle test now fails if the promise is recomputed at close instead of
+   captured at open (tail deliberately returns a different value).
+
 ## Conditions carried to the A/B phase
-1. Measure overhead at 1024 envs (abort >10%; optimize R-3 syncs if needed).
+1. Measure overhead at 1024 envs (abort >10%; optimize R-3 syncs if needed;
+   smoke-scale estimate ~4.3%).
 2. Distributional steering check on the real model (fraction of rollout z's in
    frontier clusters vs uniform baseline).
 3. Disagreement-gate calibration (flat on-distribution per checkpoint study —
    evaluate promise-relative u/|P| gating before the full runs).
+4. Optional: strict same-seed pre-patch no-op comparison if ever contested.
